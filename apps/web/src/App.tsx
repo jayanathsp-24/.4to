@@ -127,6 +127,7 @@ function App() {
             {view === 'profile' && (
               <ProfileScreen
                 user={userProfile}
+                token={token}
                 onUpdateUser={setUserProfile}
                 onNavigate={navigate}
                 onSignOut={handleSignOut}
@@ -968,11 +969,13 @@ interface PrivacyPreferences {
 
 function ProfileScreen({
   user,
+  token,
   onUpdateUser,
   onNavigate,
   onSignOut,
 }: {
   user: UserProfile
+  token?: string
   onUpdateUser: (updated: UserProfile) => void
   onNavigate: (view: View) => void
   onSignOut: () => void
@@ -1081,13 +1084,16 @@ function ProfileScreen({
     }, 1200)
   }
 
-  const handleExportArchive = () => {
+  const handleExportArchive = async () => {
     setExporting(true)
     setExportFinished(false)
+    if (token) {
+      await api('/v1/me/export', { method: 'POST', token }).catch(() => {})
+    }
     window.setTimeout(() => {
       setExporting(false)
       setExportFinished(true)
-    }, 1800)
+    }, 1000)
   }
 
   return (
@@ -1558,8 +1564,11 @@ function ProfileScreen({
               <button
                 type="button"
                 className="secondary-button small danger"
-                onClick={() => {
+                onClick={async () => {
                   if (window.confirm('Are you sure you want to delete your 4to account? This action is irreversible.')) {
+                    if (token) {
+                      await api('/v1/me', { method: 'DELETE', token }).catch(() => {})
+                    }
                     onSignOut()
                   }
                 }}

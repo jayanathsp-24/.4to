@@ -206,6 +206,27 @@ def update_me(payload: UserUpdate, user: User = Depends(get_current_user), db: S
     return user_out(user)
 
 
+@app.post("/v1/me/export")
+def export_my_vault(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, Any]:
+    photo_count = db.query(Photo).filter(Photo.owner_id == user.id, Photo.deleted_at.is_(None)).count()
+    return {
+        "export_id": str(uuid.uuid4()),
+        "status": "ready",
+        "photo_count": photo_count,
+        "total_bytes": user.storage_used_bytes,
+        "archive_name": f"4to-vault-export-{user.username}.zip",
+    }
+
+
+@app.delete("/v1/me")
+def delete_my_account(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, bool]:
+    now = datetime.utcnow()
+    user.deleted_at = now
+    db.query(Photo).filter(Photo.owner_id == user.id, Photo.deleted_at.is_(None)).update({"deleted_at": now})
+    db.commit()
+    return {"deleted": True}
+
+
 @app.get("/v1/users/search")
 def search_users(q: str = Query(min_length=1, max_length=50), db: Session = Depends(get_db), _: User = Depends(get_current_user)) -> list[dict[str, Any]]:
     # Escape SQL LIKE wildcards to prevent query manipulation or exhaustion

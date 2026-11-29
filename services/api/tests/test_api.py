@@ -80,3 +80,26 @@ def test_websocket_unauthorized_subscription_rejected():
         assert "error" in msg
         assert "Forbidden" in msg["error"]
 
+
+def test_gdpr_account_deletion_and_export():
+    reg = client.post(
+        "/v1/auth/register",
+        json={"email": "gdpr@example.com", "password": "password123", "username": "gdpruser", "display_name": "GDPR User"},
+    )
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    export_res = client.post("/v1/me/export", headers=headers)
+    assert export_res.status_code == 200
+    assert export_res.json()["status"] == "ready"
+    assert export_res.json()["archive_name"] == "4to-vault-export-gdpruser.zip"
+
+    del_res = client.delete("/v1/me", headers=headers)
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] is True
+
+    # Deleted user can no longer access /v1/me
+    me_after = client.get("/v1/me", headers=headers)
+    assert me_after.status_code == 401
+
+
