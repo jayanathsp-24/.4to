@@ -120,7 +120,7 @@ function App() {
         {loading ? <Loading /> : (
           <>
             {view === 'spaces' && <SpacesScreen spaces={spaceItems} onOpen={(s) => openSpace(s, 'spaces')} onCreate={() => setCreateOpen(true)} />}
-            {view === 'space' && <SpaceScreen space={selectedSpace} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
+            {view === 'space' && <SpaceScreen space={selectedSpace} token={token} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
             {view === 'tree' && <TreeScreen spaces={spaceItems} onOpenSpace={(s) => openSpace(s, 'tree')} />}
             {view === 'feed' && <FeedScreen />}
             {view === 'friends' && <FriendsScreen />}
@@ -405,17 +405,37 @@ function CreateSpaceModal({ token, onClose, onCreate }: { token: string; onClose
   )
 }
 
-function SpaceScreen({ space, onBack, onUpdate }: { space: Space; onBack: () => void; onUpdate: (space: Space) => void }) {
+function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: string; onBack: () => void; onUpdate: (space: Space) => void }) {
   const [tab, setTab] = useState<'photos' | 'members' | 'chat'>('photos')
-  const [viewer, setViewer] = useState<string | null>(null)
+  const [viewer, setViewer] = useState<{ src: string; by: string; takenAt: string } | null>(null)
   const [chat, setChat] = useState(['Maya: This sunset was unreal.', 'Theo: Uploading mine after lunch!'])
   const [message, setMessage] = useState('')
   const [copied, setCopied] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [exportStatus, setExportStatus] = useState<'idle' | 'packing' | 'ready'>('idle')
+  const [suggestOpen, setSuggestOpen] = useState(false)
+  const [spacePhotos, setSpacePhotos] = useState(photos)
+
   async function shareSpace() {
     const text = `Join my .4to Photo Space "${space.name}" with code ${space.inviteCode ?? 'COAST26'}: ${window.location.origin}/join/${space.inviteCode ?? 'COAST26'}`
     try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 1800) } catch { setCopied(false) }
   }
+
+  async function handleDownloadAll() {
+    setExportStatus('packing')
+    try {
+      if (token) {
+        await api(`/v1/spaces/${space.id}/export`, { method: 'POST', token })
+      }
+    } catch {
+      // Offline demo fallback
+    }
+    window.setTimeout(() => {
+      setExportStatus('ready')
+      window.setTimeout(() => setExportStatus('idle'), 3000)
+    }, 1000)
+  }
+
   function send(event: FormEvent) { event.preventDefault(); if (message.trim()) { setChat(current => [...current, `You: ${message.trim()}`]); setMessage('') } }
   return (
     <section className="space-detail">
@@ -431,13 +451,74 @@ function SpaceScreen({ space, onBack, onUpdate }: { space: Space; onBack: () => 
           <button className={tab === 'members' ? 'active' : ''} onClick={() => setTab('members')}>{t.members}</button>
           <button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>{t.chat}<span className="tab-badge">3</span></button>
         </div>
-        {tab === 'photos' && <div className="toolbar-actions"><button className="secondary-button small" onClick={shareSpace}>{copied ? 'Copied join link' : 'Invite friends'}</button><button className="secondary-button small">{t.downloadAll}</button><button className="primary-button small">＋ {t.addPhotos}</button></div>}
+        {tab === 'photos' && (
+          <div className="toolbar-actions">
+            <button className="secondary-button small" onClick={shareSpace}>{copied ? 'Copied join link' : 'Invite friends'}</button>
+            <button className="secondary-button small" onClick={handleDownloadAll} disabled={exportStatus === 'packing'}>
+              {exportStatus === 'packing' ? 'Packing ZIP...' : exportStatus === 'ready' ? '✓ ZIP Ready' : t.downloadAll}
+            </button>
+            <button className="primary-button small" onClick={() => setSuggestOpen(true)}>＋ {t.addPhotos}</button>
+          </div>
+        )}
       </div>
-      {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid onView={setViewer} /></>}
+      {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid items={spacePhotos} onView={setViewer} /></>}
       {tab === 'members' && <div className="people-list">{people.map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><span>{person.role}</span><button className="text-button">{t.remind}</button></div>)}</div>}
       {tab === 'chat' && <div className="chat-panel"><div className="messages">{chat.map((message, index) => <div className={message.startsWith('You') ? 'message own' : 'message'} key={index}>{message}</div>)}</div><form className="chat-compose" onSubmit={send}><input value={message} onChange={event => setMessage(event.target.value)} placeholder={t.chatPlaceholder} /><button className="primary-button small" type="submit">{t.send}</button></form></div>}
-      {viewer && <div className="viewer" onClick={() => setViewer(null)}><button className="viewer-close">×</button><img src={viewer} alt="" onClick={event => event.stopPropagation()} /></div>}
+      {viewer && (
+        <div className="viewer" onClick={() => setViewer(null)}>
+          <button className="viewer-close">×</button>
+          <div onClick={e => e.stopPropagation()} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+            <img src={viewer.src} alt="" style={{ maxHeight: '78vh', maxWidth: '90vw', borderRadius: 12 }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 16, background: 'var(--surface)', padding: '8px 16px', borderRadius: 999, border: '1px solid var(--border)' }}>
+              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>By <b style={{ color: 'var(--text)' }}>{viewer.by}</b> · {viewer.takenAt}</span>
+              <a
+                href={viewer.src}
+                download={`4to-original-${Date.now()}.jpg`}
+                className="primary-button small"
+                style={{ textDecoration: 'none' }}
+              >
+                ↓ Download Original
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
       {settingsOpen && <SpaceSettings space={space} onClose={() => setSettingsOpen(false)} onSave={updated => { onUpdate(updated); setSettingsOpen(false) }} />}
+      {suggestOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => setSuggestOpen(false)}>
+          <section className="modal" role="dialog" aria-modal="true" onMouseDown={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <p>REFERENCE-BASED SHARING</p>
+                <h2>Share from Your Vault</h2>
+              </div>
+              <button className="icon-button" onClick={() => setSuggestOpen(false)}>×</button>
+            </div>
+            <p style={{ color: 'var(--text-muted)', fontSize: 13, margin: '0 0 12px' }}>
+              Photos matching <b>{space.dates}</b> (±1 day). Originals remain safely in your private tree; only a reference is added to this Space.
+            </p>
+            <div className="preview-picker">
+              {photos.map(p => (
+                <button
+                  type="button"
+                  key={p.id}
+                  className="preview-option"
+                  onClick={() => {
+                    setSpacePhotos(curr => [{ ...p, id: `ref-${Date.now()}-${p.id}`, by: 'You (Ref)' }, ...curr])
+                    setSuggestOpen(false)
+                  }}
+                >
+                  <img src={p.src} alt="" />
+                  <span>{p.takenAt} · Share Reference</span>
+                </button>
+              ))}
+            </div>
+            <div className="modal-actions" style={{ marginTop: 14 }}>
+              <button type="button" className="secondary-button" onClick={() => setSuggestOpen(false)}>Close</button>
+            </div>
+          </section>
+        </div>
+      )}
     </section>
   )
 }
@@ -457,8 +538,8 @@ function SpaceSettings({ space, onClose, onSave }: { space: Space; onClose: () =
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="modal" onMouseDown={event => event.stopPropagation()}><div className="modal-header"><div><p>PHOTO SPACE</p><h2>Space settings</h2></div><button className="icon-button" onClick={onClose}>×</button></div><form onSubmit={event => { event.preventDefault(); const cover = photos.find(photo => photo.id === coverPhotoId); onSave({ ...space, name, handle, description, coverPhotoId, cover: cover?.src ?? space.cover }) }}><label><span>Name</span><input value={name} onChange={event => setName(event.target.value)} /></label><label><span>.4to Space handle</span><div className="handle-control"><input value={handle} onChange={event => setHandle(event.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))} /><button type="button" className="secondary-button small" onClick={copySpaceLink}>{copied ? 'Copied' : 'Copy link'}</button></div><small className="field-hint">Share as @{handle || 'your_space'}</small></label><label><span>Description</span><textarea value={description} onChange={event => setDescription(event.target.value)} /></label><fieldset><legend>Preview image from this Space</legend><div className="preview-picker">{photos.map(photo => <button type="button" key={photo.id} className={photo.id === coverPhotoId ? 'preview-option selected' : 'preview-option'} onClick={() => setCoverPhotoId(photo.id)}><img src={photo.src} alt={`Use photo by ${photo.by}`} /><span>{photo.by} · {photo.takenAt}</span></button>)}</div></fieldset><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button type="submit" className="primary-button">Save settings</button></div></form></section></div>
 }
 
-function PhotoGrid({ onView }: { onView: (src: string) => void }) {
-  return <div className="photo-grid">{photos.map(photo => <button key={photo.id} onClick={() => onView(photo.src)}><img src={photo.src} alt="" /><span>{photo.by} · {photo.takenAt}</span></button>)}</div>
+function PhotoGrid({ items = photos, onView }: { items?: typeof photos; onView: (photo: { src: string; by: string; takenAt: string }) => void }) {
+  return <div className="photo-grid">{items.map(photo => <button key={photo.id} onClick={() => onView(photo)}><img src={photo.src} alt="" /><span>{photo.by} · {photo.takenAt}</span></button>)}</div>
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
