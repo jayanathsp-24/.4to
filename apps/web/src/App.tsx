@@ -964,14 +964,52 @@ async function computeSha256(file: File): Promise<string> {
 function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: string; onBack: () => void; onUpdate: (space: Space) => void }) {
   const [tab, setTab] = useState<'photos' | 'members' | 'chat'>('photos')
   const [viewer, setViewer] = useState<{ src: string; by: string; takenAt: string } | null>(null)
-  const [chat, setChat] = useState(['Maya: This sunset was unreal.', 'Theo: Uploading mine after lunch!'])
+  const [chat, setChat] = useState<Array<{ id: string; text: string; own: boolean }>>([
+    { id: 'c1', text: 'Maya: This sunset was unreal.', own: false },
+    { id: 'c2', text: 'Theo: Uploading mine after lunch!', own: false },
+  ])
   const [message, setMessage] = useState('')
+  const [wsConnected, setWsConnected] = useState(false)
   const [copied, setCopied] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [exportStatus, setExportStatus] = useState<'idle' | 'packing' | 'ready'>('idle')
   const [suggestOpen, setSuggestOpen] = useState(false)
   const [spacePhotos, setSpacePhotos] = useState(photos)
+
+  useEffect(() => {
+    if (!token) return
+    let active = true
+    api<Array<{ id: string; body: string; sender_id: string }>>(`/v1/spaces/${space.id}/messages`, { token })
+      .then(rows => {
+        if (!active || !rows.length) return
+        setChat(rows.map(r => ({ id: r.id, text: r.body, own: false })))
+      })
+      .catch(() => {})
+
+    const wsBase = ((import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000').replace(/^http/, 'ws')
+    const socket = new WebSocket(`${wsBase}/v1/ws?token=${encodeURIComponent(token)}`)
+    socket.onopen = () => {
+      if (!active) return
+      setWsConnected(true)
+      socket.send(JSON.stringify({ action: 'subscribe', space_id: space.id }))
+    }
+    socket.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(evt.data) as { id?: string; body?: string; error?: string }
+        if (data.body && data.id) {
+          setChat(curr => curr.some(m => m.id === data.id) ? curr : [...curr, { id: data.id!, text: data.body!, own: false }])
+        }
+      } catch {}
+    }
+    socket.onclose = () => {
+      if (active) setWsConnected(false)
+    }
+    return () => {
+      active = false
+      socket.close()
+    }
+  }, [space.id, token])
   async function shareSpace() {
     const text = `Join my .4to Photo Space "${space.name}" with code ${space.inviteCode ?? 'COAST26'}: ${window.location.origin}/join/${space.inviteCode ?? 'COAST26'}`
     try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 1800) } catch { setCopied(false) }
@@ -992,7 +1030,24 @@ function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: 
     }, 1000)
   }
 
-  function send(event: FormEvent) { event.preventDefault(); if (message.trim()) { setChat(current => [...current, `You: ${message.trim()}`]); setMessage('') } }
+  async function send(event: FormEvent) {
+    event.preventDefault()
+    const body = message.trim()
+    if (!body) return
+    setMessage('')
+    if (token) {
+      try {
+        const created = await api<{ id: string; body: string }>(`/v1/spaces/${space.id}/messages`, {
+          method: 'POST',
+          token,
+          body: { body },
+        })
+        setChat(curr => curr.some(m => m.id === created.id) ? curr : [...curr, { id: created.id, text: `You: ${created.body}`, own: true }])
+        return
+      } catch {}
+    }
+    setChat(current => [...current, { id: `local-${Date.now()}`, text: `You: ${body}`, own: true }])
+  }
   return (
     <section className="space-detail">
       <div className="detail-cover" style={{ backgroundImage: `url("${space.cover}")` }}>
@@ -1005,7 +1060,7 @@ function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: 
         <div className="tabs">
           <button className={tab === 'photos' ? 'active' : ''} onClick={() => setTab('photos')}>{t.photos}</button>
           <button className={tab === 'members' ? 'active' : ''} onClick={() => setTab('members')}>{t.members}</button>
-          <button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>{t.chat}<span className="tab-badge">3</span></button>
+          <button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>{t.chat}<span className="tab-badge">{chat.length}</span></button>
         </div>
         {tab === 'photos' && (
           <div className="toolbar-actions">
@@ -1020,7 +1075,15 @@ function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: 
       </div>
       {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid items={spacePhotos} onView={setViewer} /></>}
       {tab === 'members' && <div className="people-list">{people.map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><span>{person.role}</span><button className="text-button">{t.remind}</button></div>)}</div>}
-      {tab === 'chat' && <div className="chat-panel"><div className="messages">{chat.map((message, index) => <div className={message.startsWith('You') ? 'message own' : 'message'} key={index}>{message}</div>)}</div><form className="chat-compose" onSubmit={send}><input value={message} onChange={event => setMessage(event.target.value)} placeholder={t.chatPlaceholder} /><button className="primary-button small" type="submit">{t.send}</button></form></div>}
+      {tab === 'chat' && (
+        <div className="chat-panel">
+          <div style={{ padding: '6px 14px', borderBottom: '1px solid var(--border)', fontSize: 11, color: wsConnected ? 'var(--lime)' : 'var(--text-muted)' }}>
+            {wsConnected ? '● Live WebSocket connected' : '○ Local chat mode'}
+          </div>
+          <div className="messages">{chat.map(item => <div className={item.own ? 'message own' : 'message'} key={item.id}>{item.text}</div>)}</div>
+          <form className="chat-compose" onSubmit={send}><input value={message} onChange={event => setMessage(event.target.value)} placeholder={t.chatPlaceholder} /><button className="primary-button small" type="submit">{t.send}</button></form>
+        </div>
+      )}
       {viewer && (
         <div className="viewer" onClick={() => setViewer(null)}>
           <button className="viewer-close">×</button>
