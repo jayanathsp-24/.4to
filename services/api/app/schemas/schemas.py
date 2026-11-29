@@ -1,6 +1,7 @@
 from datetime import datetime, date
+from typing import Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 
 class ORMModel(BaseModel):
@@ -8,15 +9,45 @@ class ORMModel(BaseModel):
 
 
 class Register(BaseModel):
-    email: EmailStr
+    email: EmailStr | None = None
+    phone: str | None = Field(default=None, min_length=7, max_length=20)
     password: str = Field(min_length=8, max_length=128)
     username: str = Field(pattern=r"^[a-zA-Z0-9_]{3,30}$")
     display_name: str = Field(min_length=1, max_length=80)
 
+    @model_validator(mode="after")
+    def require_email_or_phone(self) -> "Register":
+        if not self.email and not self.phone:
+            raise ValueError("Either an email address or a mobile phone number is required.")
+        return self
+
 
 class Login(BaseModel):
-    email: EmailStr
-    password: str
+    identifier: str | None = None
+    email: EmailStr | None = None
+    phone: str | None = None
+    password: str | None = None
+    otp_code: str | None = Field(default=None, min_length=6, max_length=6)
+
+    @model_validator(mode="after")
+    def require_identifier(self) -> "Login":
+        if not (self.identifier or self.email or self.phone):
+            raise ValueError("Email or mobile phone number is required.")
+        if not self.password and not self.otp_code:
+            raise ValueError("Password or verification code is required.")
+        return self
+
+
+class OTPSendRequest(BaseModel):
+    target: str = Field(min_length=3, max_length=255)
+    channel: Literal["email", "sms"] | None = None
+    purpose: Literal["register", "login", "verify"] = "verify"
+
+
+class OTPVerifyRequest(BaseModel):
+    target: str = Field(min_length=3, max_length=255)
+    code: str = Field(pattern=r"^\d{6}$")
+    purpose: Literal["register", "login", "verify"] = "verify"
 
 
 class Refresh(BaseModel):
@@ -31,7 +62,10 @@ class TokenPair(ORMModel):
 
 class UserOut(ORMModel):
     id: UUID
-    email: EmailStr
+    email: EmailStr | None = None
+    phone: str | None = None
+    email_verified: bool = False
+    phone_verified: bool = False
     username: str
     display_name: str
     avatar_url: str | None = None

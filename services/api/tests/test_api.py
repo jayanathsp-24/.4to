@@ -80,3 +80,53 @@ def test_websocket_unauthorized_subscription_rejected():
         assert "error" in msg
         assert "Forbidden" in msg["error"]
 
+
+def test_phone_register_otp_verify_and_login():
+    reg = client.post(
+        "/v1/auth/register",
+        json={
+            "phone": "+94771234567",
+            "password": "StrongPassword123",
+            "username": "jayanath_dev",
+            "display_name": "Jayanath",
+        },
+    )
+    assert reg.status_code == 201
+    data = reg.json()
+    assert data["user"]["username"] == "jayanath_dev"
+    assert data["user"]["phone"] == "+94771234567"
+    assert data["user"]["phone_verified"] is False
+    dev_sms_code = data["dev_otps"]["sms"]
+
+    # Verify phone with OTP
+    verify = client.post(
+        "/v1/auth/otp/verify",
+        json={"target": "+94771234567", "code": dev_sms_code, "purpose": "register"},
+    )
+    assert verify.status_code == 200
+    assert verify.json()["verified"] is True
+    assert verify.json()["user"]["phone_verified"] is True
+
+    # Login via phone + password
+    login_pw = client.post(
+        "/v1/auth/login",
+        json={"identifier": "+94771234567", "password": "StrongPassword123"},
+    )
+    assert login_pw.status_code == 200
+    assert "access_token" in login_pw.json()
+
+    # Login via phone + OTP
+    otp_req = client.post(
+        "/v1/auth/otp/send",
+        json={"target": "+94771234567", "channel": "sms", "purpose": "login"},
+    )
+    assert otp_req.status_code == 200
+    login_code = otp_req.json()["dev_otp"]
+    login_otp = client.post(
+        "/v1/auth/login",
+        json={"identifier": "+94771234567", "otp_code": login_code},
+    )
+    assert login_otp.status_code == 200
+    assert "access_token" in login_otp.json()
+
+
