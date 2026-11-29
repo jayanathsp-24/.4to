@@ -134,17 +134,10 @@ def test_vault_upload_dedup_quota_and_stats():
     reg = client.post(
         "/v1/auth/register",
         json={"email": "vault@example.com", "password": "password123", "username": "vaultuser", "display_name": "Vault User"},
-=======
-def test_gdpr_account_deletion_and_export():
-    reg = client.post(
-        "/v1/auth/register",
-        json={"email": "gdpr@example.com", "password": "password123", "username": "gdpruser", "display_name": "GDPR User"},
->>>>>>> feat/epic-9-privacy-portability
     )
     token = reg.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
-<<<<<<< HEAD
     # Unsupported MIME rejected
     bad_mime = client.post(
         "/v1/uploads/init",
