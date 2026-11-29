@@ -119,7 +119,18 @@ function App() {
         </header>
         {loading ? <Loading /> : (
           <>
-            {view === 'spaces' && <SpacesScreen spaces={spaceItems} onOpen={(s) => openSpace(s, 'spaces')} onCreate={() => setCreateOpen(true)} />}
+            {view === 'spaces' && (
+              <SpacesScreen
+                spaces={spaceItems}
+                token={token}
+                onOpen={(s) => openSpace(s, 'spaces')}
+                onCreate={() => setCreateOpen(true)}
+                onJoinSpace={(joined) => {
+                  setSpaceItems(current => current.some(s => s.id === joined.id) ? current : [joined, ...current])
+                  openSpace(joined, 'spaces')
+                }}
+              />
+            )}
             {view === 'space' && <SpaceScreen space={selectedSpace} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
             {view === 'tree' && <TreeScreen spaces={spaceItems} onOpenSpace={(s) => openSpace(s, 'tree')} />}
             {view === 'feed' && <FeedScreen />}
@@ -334,10 +345,80 @@ function PageHeader({ title, action }: { title: string; action?: ReactNode }) {
   return <div className="page-header"><h1>{title}</h1>{action}</div>
 }
 
-function SpacesScreen({ spaces: spaceItems, onOpen, onCreate }: { spaces: Space[]; onOpen: (space: Space) => void; onCreate: () => void }) {
+function SpacesScreen({
+  spaces: spaceItems,
+  token,
+  onOpen,
+  onCreate,
+  onJoinSpace,
+}: {
+  spaces: Space[]
+  token: string
+  onOpen: (space: Space) => void
+  onCreate: () => void
+  onJoinSpace: (space: Space) => void
+}) {
+  const [joinOpen, setJoinOpen] = useState(false)
+  const [inviteCode, setInviteCode] = useState('')
+  const [joinError, setJoinError] = useState('')
+  const [joining, setJoining] = useState(false)
+
+  async function submitJoin(event: FormEvent) {
+    event.preventDefault()
+    const clean = inviteCode.trim().toUpperCase()
+    if (!clean) return
+    setJoining(true)
+    setJoinError('')
+    try {
+      if (token) {
+        const res = await api<{ space_id: string; name: string }>(`/v1/spaces/join/${encodeURIComponent(clean)}`, {
+          method: 'POST',
+          token,
+        })
+        onJoinSpace({
+          id: res.space_id,
+          name: res.name,
+          inviteCode: clean,
+          branchName: res.name,
+          description: 'Joined via invite code.',
+          dates: 'Active Space',
+          cover: spaces[0].cover,
+          progress: 1,
+          total: 2,
+        })
+      } else {
+        onJoinSpace({
+          id: `joined-${clean}`,
+          name: `Space ${clean}`,
+          inviteCode: clean,
+          branchName: `Space ${clean}`,
+          description: 'Joined via invite code.',
+          dates: 'Active Space',
+          cover: spaces[1]?.cover ?? spaces[0].cover,
+          progress: 1,
+          total: 2,
+        })
+      }
+      setJoinOpen(false)
+      setInviteCode('')
+    } catch (cause) {
+      setJoinError(cause instanceof Error ? cause.message : 'Invalid invite code')
+    } finally {
+      setJoining(false)
+    }
+  }
+
   return (
     <section className="page">
-      <PageHeader title={t.spaces} action={<button className="primary-button small" onClick={onCreate}>＋ <span>{t.newSpace}</span></button>} />
+      <PageHeader
+        title={t.spaces}
+        action={
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="secondary-button small" onClick={() => setJoinOpen(true)}>Join by code</button>
+            <button className="primary-button small" onClick={onCreate}>＋ <span>{t.newSpace}</span></button>
+          </div>
+        }
+      />
       <div className="space-grid">
         {spaceItems.map(space => (
           <button className="space-card" key={space.id} onClick={() => onOpen(space)}>
@@ -356,33 +437,73 @@ function SpacesScreen({ spaces: spaceItems, onOpen, onCreate }: { spaces: Space[
           </button>
         ))}
       </div>
+
+      {joinOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => setJoinOpen(false)}>
+          <section className="modal" role="dialog" aria-modal="true" onMouseDown={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <p>COLLABORATIVE ALBUM</p>
+                <h2>Join Photo Space</h2>
+              </div>
+              <button className="icon-button" onClick={() => setJoinOpen(false)}>×</button>
+            </div>
+            <form onSubmit={submitJoin}>
+              <label>
+                <span>8-Character Invite Code</span>
+                <input
+                  value={inviteCode}
+                  onChange={e => setInviteCode(e.target.value.toUpperCase())}
+                  placeholder="e.g. COAST26"
+                  required
+                  autoFocus
+                />
+              </label>
+              {joinError && <p className="auth-error">{joinError}</p>}
+              <div className="modal-actions">
+                <button type="button" className="secondary-button" onClick={() => setJoinOpen(false)}>{t.cancel}</button>
+                <button type="submit" className="primary-button" disabled={joining}>
+                  {joining ? 'Joining...' : 'Join Space'}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
     </section>
   )
 }
 
 function CreateSpaceModal({ token, onClose, onCreate }: { token: string; onClose: () => void; onCreate: (space: Space) => void }) {
+  const today = new Date().toISOString().slice(0, 10)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
+  const [startDate, setStartDate] = useState(today)
+  const [endDate, setEndDate] = useState(today)
+  const [selectedMembers, setSelectedMembers] = useState<string[]>([])
   const [error, setError] = useState('')
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     setError('')
+    if (endDate < startDate) {
+      setError('End date must not precede start date.')
+      return
+    }
     try {
-      const start = new Date().toISOString().slice(0, 10)
       const created = token
-        ? await api<{ id: string; name: string; description: string | null; start_date: string; end_date: string; invite_code: string; handle: string }>('/v1/spaces', { method: 'POST', token, body: { name: name.trim(), description: description.trim() || null, start_date: start, end_date: start } })
+        ? await api<{ id: string; name: string; description: string | null; start_date: string; end_date: string; invite_code: string; handle: string }>('/v1/spaces', { method: 'POST', token, body: { name: name.trim(), description: description.trim() || null, start_date: startDate, end_date: endDate } })
         : null
       onCreate({
         id: created?.id ?? `space-${Date.now()}`,
         name: created?.name ?? name.trim(),
         handle: created?.handle,
-        inviteCode: created?.invite_code,
+        inviteCode: created?.invite_code ?? Math.random().toString(36).slice(2, 10).toUpperCase(),
         branchName: created?.name ?? name.trim(),
         description: created?.description ?? (description.trim() || 'A new shared photo album.'),
-        dates: 'Dates to be confirmed',
+        dates: startDate === endDate ? startDate : `${startDate} – ${endDate}`,
         cover: spaces[0].cover,
         progress: 0,
-        total: 1,
+        total: Math.max(1, 1 + selectedMembers.length),
       })
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not create Photo Space')
@@ -395,8 +516,26 @@ function CreateSpaceModal({ token, onClose, onCreate }: { token: string; onClose
         <form onSubmit={submit}>
           <label><span>{t.name}</span><input value={name} onChange={event => setName(event.target.value)} placeholder="Coast Weekend" required /></label>
           <label><span>{t.description}</span><textarea value={description} onChange={event => setDescription(event.target.value)} placeholder="A few words for the group" /></label>
-          <div className="form-row"><label><span>{t.startDate}</span><input type="date" /></label><label><span>{t.endDate}</span><input type="date" /></label></div>
-          <fieldset><legend>{t.inviteFriends}</legend><div className="member-picker">{people.map(person => <label key={person.id}><input type="checkbox" /><Avatar person={person} size={32} /><span>{person.name}</span></label>)}</div></fieldset>
+          <div className="form-row">
+            <label><span>{t.startDate}</span><input type="date" value={startDate} onChange={e => setStartDate(e.target.value)} required /></label>
+            <label><span>{t.endDate}</span><input type="date" value={endDate} onChange={e => setEndDate(e.target.value)} required /></label>
+          </div>
+          <fieldset>
+            <legend>{t.inviteFriends}</legend>
+            <div className="member-picker">
+              {people.map(person => (
+                <label key={person.id}>
+                  <input
+                    type="checkbox"
+                    checked={selectedMembers.includes(person.id)}
+                    onChange={e => setSelectedMembers(curr => e.target.checked ? [...curr, person.id] : curr.filter(id => id !== person.id))}
+                  />
+                  <Avatar person={person} size={32} />
+                  <span>{person.name}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
           <div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>{t.cancel}</button><button type="submit" className="primary-button">{t.createSpace}</button></div>
           {error && <p className="auth-error">{error}</p>}
         </form>
