@@ -134,10 +134,17 @@ def test_vault_upload_dedup_quota_and_stats():
     reg = client.post(
         "/v1/auth/register",
         json={"email": "vault@example.com", "password": "password123", "username": "vaultuser", "display_name": "Vault User"},
+=======
+def test_gdpr_account_deletion_and_export():
+    reg = client.post(
+        "/v1/auth/register",
+        json={"email": "gdpr@example.com", "password": "password123", "username": "gdpruser", "display_name": "GDPR User"},
+>>>>>>> feat/epic-9-privacy-portability
     )
     token = reg.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
+<<<<<<< HEAD
     # Unsupported MIME rejected
     bad_mime = client.post(
         "/v1/uploads/init",
@@ -231,5 +238,27 @@ def test_space_roles_and_invite_code():
     members = client.get(f"/v1/spaces/{space_id}/members", headers={"Authorization": f"Bearer {owner_token}"})
     assert members.status_code == 200
     assert len(members.json()) == 2
+
+
+def test_gdpr_account_deletion_and_export():
+    reg = client.post(
+        "/v1/auth/register",
+        json={"email": "gdpr@example.com", "password": "password123", "username": "gdpruser", "display_name": "GDPR User"},
+    )
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    export_res = client.post("/v1/me/export", headers=headers)
+    assert export_res.status_code == 200
+    assert export_res.json()["status"] == "ready"
+    assert export_res.json()["archive_name"] == "4to-vault-export-gdpruser.zip"
+
+    del_res = client.delete("/v1/me", headers=headers)
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] is True
+
+    # Deleted user can no longer access /v1/me
+    me_after = client.get("/v1/me", headers=headers)
+    assert me_after.status_code == 401
 
 
