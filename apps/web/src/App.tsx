@@ -120,7 +120,7 @@ function App() {
         {loading ? <Loading /> : (
           <>
             {view === 'spaces' && <SpacesScreen spaces={spaceItems} onOpen={(s) => openSpace(s, 'spaces')} onCreate={() => setCreateOpen(true)} />}
-            {view === 'space' && <SpaceScreen space={selectedSpace} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
+            {view === 'space' && <SpaceScreen space={selectedSpace} token={token} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
             {view === 'tree' && <TreeScreen spaces={spaceItems} onOpenSpace={(s) => openSpace(s, 'tree')} />}
             {view === 'feed' && <FeedScreen />}
             {view === 'friends' && <FriendsScreen />}
@@ -405,13 +405,23 @@ function CreateSpaceModal({ token, onClose, onCreate }: { token: string; onClose
   )
 }
 
-function SpaceScreen({ space, onBack, onUpdate }: { space: Space; onBack: () => void; onUpdate: (space: Space) => void }) {
+function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: string; onBack: () => void; onUpdate: (space: Space) => void }) {
   const [tab, setTab] = useState<'photos' | 'members' | 'chat'>('photos')
   const [viewer, setViewer] = useState<string | null>(null)
   const [chat, setChat] = useState(['Maya: This sunset was unreal.', 'Theo: Uploading mine after lunch!'])
   const [message, setMessage] = useState('')
   const [copied, setCopied] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [remindedIds, setRemindedIds] = useState<string[]>([])
+
+  async function handleRemind(personId: string) {
+    if (remindedIds.includes(personId)) return
+    setRemindedIds(curr => [...curr, personId])
+    if (token) {
+      await api(`/v1/spaces/${space.id}/remind/${personId}`, { method: 'POST', token }).catch(() => {})
+    }
+  }
+
   async function shareSpace() {
     const text = `Join my .4to Photo Space "${space.name}" with code ${space.inviteCode ?? 'COAST26'}: ${window.location.origin}/join/${space.inviteCode ?? 'COAST26'}`
     try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 1800) } catch { setCopied(false) }
@@ -434,7 +444,24 @@ function SpaceScreen({ space, onBack, onUpdate }: { space: Space; onBack: () => 
         {tab === 'photos' && <div className="toolbar-actions"><button className="secondary-button small" onClick={shareSpace}>{copied ? 'Copied join link' : 'Invite friends'}</button><button className="secondary-button small">{t.downloadAll}</button><button className="primary-button small">＋ {t.addPhotos}</button></div>}
       </div>
       {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid onView={setViewer} /></>}
-      {tab === 'members' && <div className="people-list">{people.map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><span>{person.role}</span><button className="text-button">{t.remind}</button></div>)}</div>}
+      {tab === 'members' && (
+        <div className="people-list">
+          {people.map(person => (
+            <div className="person-row" key={person.id}>
+              <Avatar person={person} />
+              <div><b>{person.name}</b><p>@{person.username}</p></div>
+              <span>{person.role}</span>
+              <button
+                className="text-button"
+                disabled={remindedIds.includes(person.id)}
+                onClick={() => handleRemind(person.id)}
+              >
+                {remindedIds.includes(person.id) ? 'Reminded ✓' : t.remind}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {tab === 'chat' && <div className="chat-panel"><div className="messages">{chat.map((message, index) => <div className={message.startsWith('You') ? 'message own' : 'message'} key={index}>{message}</div>)}</div><form className="chat-compose" onSubmit={send}><input value={message} onChange={event => setMessage(event.target.value)} placeholder={t.chatPlaceholder} /><button className="primary-button small" type="submit">{t.send}</button></form></div>}
       {viewer && <div className="viewer" onClick={() => setViewer(null)}><button className="viewer-close">×</button><img src={viewer} alt="" onClick={event => event.stopPropagation()} /></div>}
       {settingsOpen && <SpaceSettings space={space} onClose={() => setSettingsOpen(false)} onSave={updated => { onUpdate(updated); setSettingsOpen(false) }} />}
