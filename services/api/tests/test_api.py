@@ -192,3 +192,44 @@ def test_vault_upload_dedup_quota_and_stats():
     assert stats_after.json()["storage_used_bytes"] == 0
 
 
+def test_space_roles_and_invite_code():
+    owner_reg = client.post(
+        "/v1/auth/register",
+        json={"email": "spaceowner@example.com", "password": "password123", "username": "spaceowner", "display_name": "Space Owner"},
+    )
+    owner_token = owner_reg.json()["access_token"]
+    member_reg = client.post(
+        "/v1/auth/register",
+        json={"email": "spacemember@example.com", "password": "password123", "username": "spacemember", "display_name": "Space Member"},
+    )
+    member_token = member_reg.json()["access_token"]
+    member_id = member_reg.json()["user"]["id"]
+
+    created = client.post(
+        "/v1/spaces",
+        headers={"Authorization": f"Bearer {owner_token}"},
+        json={"name": "Role Test Trip", "start_date": "2026-07-01", "end_date": "2026-07-05"},
+    )
+    assert created.status_code == 201
+    space_id = created.json()["id"]
+    invite_code = created.json()["invite_code"]
+
+    joined = client.post(
+        f"/v1/spaces/join/{invite_code}",
+        headers={"Authorization": f"Bearer {member_token}"},
+    )
+    assert joined.status_code == 200
+
+    # Promote member to admin
+    promoted = client.patch(
+        f"/v1/spaces/{space_id}/members/{member_id}/role?role=admin",
+        headers={"Authorization": f"Bearer {owner_token}"},
+    )
+    assert promoted.status_code == 200
+    assert promoted.json()["role"] == "admin"
+
+    members = client.get(f"/v1/spaces/{space_id}/members", headers={"Authorization": f"Bearer {owner_token}"})
+    assert members.status_code == 200
+    assert len(members.json()) == 2
+
+

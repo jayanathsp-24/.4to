@@ -1043,6 +1043,45 @@ def leave_space(space_id: uuid.UUID, db: Session = Depends(get_db), user: User =
     return {"status": "left"}
 
 
+@app.get("/v1/spaces/{space_id}/members")
+def list_space_members(space_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
+    require_joined(db, space_id, user)
+    rows = db.scalars(select(SpaceMember).where(SpaceMember.space_id == space_id, SpaceMember.status.in_(["joined", "invited"]))).all()
+    result: list[dict[str, Any]] = []
+    for m in rows:
+        u = db.get(User, m.user_id)
+        if u:
+            result.append({
+                "user_id": str(u.id),
+                "username": u.username,
+                "display_name": u.display_name,
+                "avatar_url": u.avatar_url,
+                "role": m.role,
+                "membership_type": m.membership_type,
+                "status": m.status,
+            })
+    return result
+
+
+@app.patch("/v1/spaces/{space_id}/members/{member_id}/role")
+def update_member_role(
+    space_id: uuid.UUID,
+    member_id: uuid.UUID,
+    role: str = Query(pattern=r"^(admin|member)$"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    actor = require_joined(db, space_id, user)
+    if actor.role != "owner":
+        raise HTTPException(403, "Only the Space owner can change member roles")
+    member = member_for(db, space_id, member_id)
+    if not member or member.status != "joined" or member.role == "owner":
+        raise HTTPException(404, "Target member not found")
+    member.role = role
+    db.commit()
+    return {"status": "updated", "role": member.role}
+
+
 @app.delete("/v1/spaces/{space_id}/members/{member_id}")
 def remove_member(space_id: uuid.UUID, member_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, bool]:
     actor = require_joined(db, space_id, user)
