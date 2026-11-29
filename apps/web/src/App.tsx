@@ -123,7 +123,7 @@ function App() {
             {view === 'space' && <SpaceScreen space={selectedSpace} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
             {view === 'tree' && <TreeScreen spaces={spaceItems} onOpenSpace={(s) => openSpace(s, 'tree')} />}
             {view === 'feed' && <FeedScreen />}
-            {view === 'friends' && <FriendsScreen />}
+            {view === 'friends' && <FriendsScreen token={token} />}
             {view === 'profile' && (
               <ProfileScreen
                 user={userProfile}
@@ -930,16 +930,117 @@ function FeedScreen() {
   return <section className="page"><PageHeader title={t.feed} /><div className="empty-state"><div className="empty-icon">◇</div><h2>{t.emptyTitle}</h2><p>Personal posts will appear here in a future update.</p></div></section>
 }
 
-function FriendsScreen() {
+function FriendsScreen({ token }: { token: string }) {
   const [query, setQuery] = useState('')
   const [requests, setRequests] = useState(['u2'])
-  const results = people.filter(person => `${person.name} ${person.username}`.toLowerCase().includes(query.toLowerCase()))
+  const [sentIds, setSentIds] = useState<string[]>([])
+  const [liveFriends, setLiveFriends] = useState<Person[]>(people)
+
+  useEffect(() => {
+    if (!token) return
+    let active = true
+    if (query.trim()) {
+      const timer = window.setTimeout(() => {
+        api<Array<{ id: string; username: string; display_name: string; avatar_url?: string }>>(
+          `/v1/users/search?q=${encodeURIComponent(query.trim())}`,
+          { token }
+        )
+          .then(rows => {
+            if (!active) return
+            setLiveFriends(rows.map(u => ({
+              id: u.id,
+              name: u.display_name,
+              username: u.username,
+              avatar: u.avatar_url || people[0].avatar,
+              role: 'User',
+            })))
+          })
+          .catch(() => {})
+      }, 250)
+      return () => { active = false; window.clearTimeout(timer) }
+    } else {
+      api<Array<{ id: string; username: string; display_name: string; avatar_url?: string }>>('/v1/friends', { token })
+        .then(rows => {
+          if (active && rows.length > 0) {
+            setLiveFriends(rows.map(u => ({
+              id: u.id,
+              name: u.display_name,
+              username: u.username,
+              avatar: u.avatar_url || people[0].avatar,
+              role: 'Friend',
+            })))
+          }
+        })
+        .catch(() => {})
+    }
+    return () => { active = false }
+  }, [query, token])
+
+  const results = token && query.trim()
+    ? liveFriends
+    : liveFriends.filter(person => `${person.name} ${person.username}`.toLowerCase().includes(query.toLowerCase()))
+
+  async function handleSendRequest(person: Person) {
+    if (sentIds.includes(person.id)) return
+    setSentIds(curr => [...curr, person.id])
+    if (token) {
+      await api('/v1/friends/requests', {
+        method: 'POST',
+        token,
+        body: { username: person.username },
+      }).catch(() => {})
+    }
+  }
+
   return (
     <section className="page friends-page">
       <PageHeader title={t.friends} />
       <div className="search-row"><span>⌕</span><input value={query} onChange={event => setQuery(event.target.value)} placeholder={t.searchFriends} /></div>
-      {requests.length > 0 && <div className="request-section"><h2>{t.memberRequests}</h2>{people.filter(person => requests.includes(person.id)).map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><button className="primary-button small" onClick={() => setRequests(current => current.filter(id => id !== person.id))}>{t.accept}</button><button className="secondary-button small" onClick={() => setRequests(current => current.filter(id => id !== person.id))}>{t.decline}</button></div>)}</div>}
-      <div className="friends-results"><h2>{query ? t.search : 'Your friends'}</h2>{results.length ? results.map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><button className="secondary-button small">{t.sendRequest}</button></div>) : <div className="empty-inline">{t.emptyFriends}</div>}</div>
+      {requests.length > 0 && (
+        <div className="request-section">
+          <h2>{t.memberRequests}</h2>
+          {people.filter(person => requests.includes(person.id)).map(person => (
+            <div className="person-row" key={person.id}>
+              <Avatar person={person} />
+              <div><b>{person.name}</b><p>@{person.username}</p></div>
+              <button
+                className="primary-button small"
+                onClick={() => {
+                  setRequests(current => current.filter(id => id !== person.id))
+                  if (token) api(`/v1/friends/requests/${person.id}/accept`, { method: 'POST', token }).catch(() => {})
+                }}
+              >
+                {t.accept}
+              </button>
+              <button
+                className="secondary-button small"
+                onClick={() => {
+                  setRequests(current => current.filter(id => id !== person.id))
+                  if (token) api(`/v1/friends/requests/${person.id}/decline`, { method: 'POST', token }).catch(() => {})
+                }}
+              >
+                {t.decline}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="friends-results">
+        <h2>{query ? t.search : 'Your friends'}</h2>
+        {results.length ? results.map(person => (
+          <div className="person-row" key={person.id}>
+            <Avatar person={person} />
+            <div><b>{person.name}</b><p>@{person.username}</p></div>
+            <button
+              className="secondary-button small"
+              disabled={sentIds.includes(person.id)}
+              onClick={() => handleSendRequest(person)}
+            >
+              {sentIds.includes(person.id) ? 'Request sent ✓' : t.sendRequest}
+            </button>
+          </div>
+        )) : <div className="empty-inline">{t.emptyFriends}</div>}
+      </div>
     </section>
   )
 }
