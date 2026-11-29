@@ -707,16 +707,41 @@ def list_folders(db: Session = Depends(get_db), user: User = Depends(get_current
     return [FolderOut.model_validate(f) for f in db.scalars(select(TreeFolder).where(TreeFolder.owner_id == user.id)).all()]
 
 
+ALLOWED_IMAGE_MIMES = {
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+    "image/tiff",
+    "image/x-adobe-dng",
+    "image/raw",
+}
+
+
+def _safe_filename(raw_name: str) -> str:
+    base = raw_name.replace("\\", "/").split("/")[-1]
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", base).strip(".")
+    return (cleaned or "photo.bin")[:120]
+
+
 @app.post("/v1/uploads/init")
 def init_upload(payload: UploadInit, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> UploadInitOut:
     clean_expired_uploads()
+    if payload.mime_type.lower() not in ALLOWED_IMAGE_MIMES:
+        raise HTTPException(415, f"Unsupported media type: {payload.mime_type}")
     existing = db.scalar(select(Photo).where(Photo.owner_id == user.id, Photo.content_hash == payload.content_hash, Photo.deleted_at.is_(None)))
     if existing:
         return UploadInitOut(upload_id=str(existing.id), photo_id=existing.id, already_exists=True)
+    if user.storage_used_bytes + payload.size_bytes > user.storage_limit_bytes:
+        raise HTTPException(413, "Vault storage quota exceeded")
     upload_id = str(uuid.uuid4())
     pending_uploads[upload_id] = payload
+    pending_uploads[f"{upload_id}:owner"] = str(user.id)  # type: ignore[assignment]
     _pending_timestamps[upload_id] = time.time()
-    key = f"originals/{user.id}/{upload_id}/{payload.name}"
+    safe_name = _safe_filename(payload.name)
+    key = f"originals/{user.id}/{upload_id}/{safe_name}"
     try:
         url = s3_client().generate_presigned_url(
             "put_object",
@@ -731,11 +756,17 @@ def init_upload(payload: UploadInit, db: Session = Depends(get_db), user: User =
 
 @app.post("/v1/uploads/complete", status_code=201)
 def complete_upload(payload: UploadComplete, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> PhotoOut:
+    owner_id = pending_uploads.get(f"{payload.upload_id}:owner")
+    if owner_id and str(owner_id) != str(user.id):
+        raise HTTPException(403, "Forbidden: upload belongs to another user")
     metadata = pending_uploads.pop(payload.upload_id, None)
     key = pending_uploads.pop(f"{payload.upload_id}:key", None)
+    pending_uploads.pop(f"{payload.upload_id}:owner", None)
     _pending_timestamps.pop(payload.upload_id, None)
     if not metadata or not isinstance(metadata, UploadInit):
         raise HTTPException(404, "Upload not found")
+    if user.storage_used_bytes + metadata.size_bytes > user.storage_limit_bytes:
+        raise HTTPException(413, "Vault storage quota exceeded")
     photo = Photo(
         owner_id=user.id,
         folder_id=metadata.folder_id,
@@ -753,10 +784,26 @@ def complete_upload(payload: UploadComplete, db: Session = Depends(get_db), user
 
 
 @app.post("/v1/uploads/abort")
-def abort_upload(payload: UploadComplete, _: User = Depends(get_current_user)) -> dict[str, bool]:
+def abort_upload(payload: UploadComplete, user: User = Depends(get_current_user)) -> dict[str, bool]:
+    owner_id = pending_uploads.get(f"{payload.upload_id}:owner")
+    if owner_id and str(owner_id) != str(user.id):
+        raise HTTPException(403, "Forbidden: upload belongs to another user")
     pending_uploads.pop(payload.upload_id, None)
     pending_uploads.pop(f"{payload.upload_id}:key", None)
+    pending_uploads.pop(f"{payload.upload_id}:owner", None)
+    _pending_timestamps.pop(payload.upload_id, None)
     return {"ok": True}
+
+
+@app.get("/v1/vault/stats")
+def vault_stats(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, int]:
+    photo_count = db.query(Photo).filter(Photo.owner_id == user.id, Photo.deleted_at.is_(None)).count()
+    return {
+        "photo_count": photo_count,
+        "storage_used_bytes": user.storage_used_bytes,
+        "storage_limit_bytes": user.storage_limit_bytes,
+        "storage_remaining_bytes": max(0, user.storage_limit_bytes - user.storage_used_bytes),
+    }
 
 
 @app.get("/v1/tree/photos")
@@ -813,6 +860,7 @@ def delete_photo(photo_id: uuid.UUID, db: Session = Depends(get_db), user: User 
     if not photo or photo.owner_id != user.id or photo.deleted_at:
         raise HTTPException(404, "Photo not found")
     photo.deleted_at = datetime.utcnow()
+    user.storage_used_bytes = max(0, user.storage_used_bytes - photo.size_bytes)
     db.commit()
     return {"ok": True}
 
