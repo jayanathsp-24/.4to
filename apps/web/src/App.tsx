@@ -121,7 +121,7 @@ function App() {
           <>
             {view === 'spaces' && <SpacesScreen spaces={spaceItems} onOpen={(s) => openSpace(s, 'spaces')} onCreate={() => setCreateOpen(true)} />}
             {view === 'space' && <SpaceScreen space={selectedSpace} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
-            {view === 'tree' && <TreeScreen spaces={spaceItems} onOpenSpace={(s) => openSpace(s, 'tree')} />}
+            {view === 'tree' && <TreeScreen spaces={spaceItems} token={token} username={userProfile.username} onOpenSpace={(s) => openSpace(s, 'tree')} />}
             {view === 'feed' && <FeedScreen />}
             {view === 'friends' && <FriendsScreen />}
             {view === 'profile' && (
@@ -483,25 +483,84 @@ function statusClass(progress: number, total: number, unread?: number) {
 // 5. Clean, organized, readable layout inspired by biological evolution cladograms
 function TreeScreen({
   spaces: spaceItems,
+  token,
+  username,
   onOpenSpace,
 }: {
   spaces: Space[]
+  token?: string
+  username?: string
   onOpenSpace: (space: Space) => void
 }) {
   const [mode, setMode] = useState<'tree' | 'list'>('tree')
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<'all' | 'active' | 'complete'>('all')
+  const [liveSpaces, setLiveSpaces] = useState<Space[]>(spaceItems)
+
+  useEffect(() => {
+    setLiveSpaces(spaceItems)
+  }, [spaceItems])
+
+  useEffect(() => {
+    if (!token) return
+    let active = true
+    type BranchNode = {
+      name: string
+      branches?: BranchNode[]
+      spaces?: Array<{
+        space_id: string
+        name: string
+        handle?: string
+        invite_code?: string
+        start_date: string
+        end_date: string
+        cover_thumb_url?: string | null
+        member_count: number
+        my_contribution_pending: boolean
+      }>
+    }
+    api<{ root: BranchNode }>('/v1/tree/overview', { token })
+      .then(res => {
+        if (!active || !res.root) return
+        const collected: Space[] = []
+        const walk = (node: BranchNode) => {
+          for (const sp of node.spaces ?? []) {
+            collected.push({
+              id: sp.space_id,
+              name: sp.name,
+              handle: sp.handle,
+              inviteCode: sp.invite_code,
+              branchName: node.name,
+              description: 'Synced from Private Photo Tree',
+              dates: `${sp.start_date} – ${sp.end_date}`,
+              cover: sp.cover_thumb_url || spaces[0].cover,
+              progress: sp.my_contribution_pending ? Math.max(0, sp.member_count - 1) : sp.member_count,
+              total: Math.max(1, sp.member_count),
+            })
+          }
+          for (const b of node.branches ?? []) walk(b)
+        }
+        walk(res.root)
+        if (collected.length > 0) {
+          setLiveSpaces(collected)
+        }
+      })
+      .catch(() => {
+        // Keep local spaceItems when API is unavailable
+      })
+    return () => { active = false }
+  }, [token])
 
   const totalPhotos = useMemo(() => {
-    return spaceItems.reduce((acc, s, idx) => acc + (s.progress * 14 + 18 + (idx % 3) * 7), 0)
-  }, [spaceItems])
+    return liveSpaces.reduce((acc, s, idx) => acc + (s.progress * 14 + 18 + (idx % 3) * 7), 0)
+  }, [liveSpaces])
 
   const pendingContributions = useMemo(() => {
-    return spaceItems.filter(s => s.progress < s.total).length
-  }, [spaceItems])
+    return liveSpaces.filter(s => s.progress < s.total).length
+  }, [liveSpaces])
 
   const filteredSpaces: Space[] = useMemo(() => {
-    return spaceItems.filter(space => {
+    return liveSpaces.filter(space => {
       const q = search.trim().toLowerCase()
       const matchesSearch = !q ||
         space.name.toLowerCase().includes(q) ||
@@ -515,7 +574,7 @@ function TreeScreen({
       if (filter === 'complete') return space.progress >= space.total
       return true
     })
-  }, [spaceItems, search, filter])
+  }, [liveSpaces, search, filter])
 
   // Tree Dimensions
   // Central trunk along x = 480
@@ -836,7 +895,7 @@ function TreeScreen({
                 <span className="pt-origin-dot" />
                 <b>ORIGIN POINT · ROOT SEED</b>
               </div>
-              <p>@alex's Private Photo Vault</p>
+              <p>@{username || 'alex'}'s Private Photo Vault</p>
               <small>Original Quality · Never Compressed</small>
             </div>
 
