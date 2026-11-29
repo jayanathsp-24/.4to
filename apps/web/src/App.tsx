@@ -120,7 +120,7 @@ function App() {
         {loading ? <Loading /> : (
           <>
             {view === 'spaces' && <SpacesScreen spaces={spaceItems} onOpen={(s) => openSpace(s, 'spaces')} onCreate={() => setCreateOpen(true)} />}
-            {view === 'space' && <SpaceScreen space={selectedSpace} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
+            {view === 'space' && <SpaceScreen space={selectedSpace} token={token} onBack={() => navigate(returnView)} onUpdate={setSelectedSpace} />}
             {view === 'tree' && <TreeScreen spaces={spaceItems} onOpenSpace={(s) => openSpace(s, 'tree')} />}
             {view === 'feed' && <FeedScreen />}
             {view === 'friends' && <FriendsScreen />}
@@ -405,13 +405,23 @@ function CreateSpaceModal({ token, onClose, onCreate }: { token: string; onClose
   )
 }
 
-function SpaceScreen({ space, onBack, onUpdate }: { space: Space; onBack: () => void; onUpdate: (space: Space) => void }) {
+async function computeSha256(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer()
+  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer)
+  return Array.from(new Uint8Array(hashBuffer))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: string; onBack: () => void; onUpdate: (space: Space) => void }) {
   const [tab, setTab] = useState<'photos' | 'members' | 'chat'>('photos')
   const [viewer, setViewer] = useState<string | null>(null)
   const [chat, setChat] = useState(['Maya: This sunset was unreal.', 'Theo: Uploading mine after lunch!'])
   const [message, setMessage] = useState('')
   const [copied, setCopied] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [spacePhotos, setSpacePhotos] = useState(photos)
   async function shareSpace() {
     const text = `Join my .4to Photo Space "${space.name}" with code ${space.inviteCode ?? 'COAST26'}: ${window.location.origin}/join/${space.inviteCode ?? 'COAST26'}`
     try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 1800) } catch { setCopied(false) }
@@ -431,14 +441,134 @@ function SpaceScreen({ space, onBack, onUpdate }: { space: Space; onBack: () => 
           <button className={tab === 'members' ? 'active' : ''} onClick={() => setTab('members')}>{t.members}</button>
           <button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>{t.chat}<span className="tab-badge">3</span></button>
         </div>
-        {tab === 'photos' && <div className="toolbar-actions"><button className="secondary-button small" onClick={shareSpace}>{copied ? 'Copied join link' : 'Invite friends'}</button><button className="secondary-button small">{t.downloadAll}</button><button className="primary-button small">＋ {t.addPhotos}</button></div>}
+        {tab === 'photos' && <div className="toolbar-actions"><button className="secondary-button small" onClick={shareSpace}>{copied ? 'Copied join link' : 'Invite friends'}</button><button className="secondary-button small">{t.downloadAll}</button><button className="primary-button small" onClick={() => setUploadOpen(true)}>＋ {t.addPhotos}</button></div>}
       </div>
-      {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid onView={setViewer} /></>}
+      {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid items={spacePhotos} onView={setViewer} /></>}
       {tab === 'members' && <div className="people-list">{people.map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><span>{person.role}</span><button className="text-button">{t.remind}</button></div>)}</div>}
       {tab === 'chat' && <div className="chat-panel"><div className="messages">{chat.map((message, index) => <div className={message.startsWith('You') ? 'message own' : 'message'} key={index}>{message}</div>)}</div><form className="chat-compose" onSubmit={send}><input value={message} onChange={event => setMessage(event.target.value)} placeholder={t.chatPlaceholder} /><button className="primary-button small" type="submit">{t.send}</button></form></div>}
       {viewer && <div className="viewer" onClick={() => setViewer(null)}><button className="viewer-close">×</button><img src={viewer} alt="" onClick={event => event.stopPropagation()} /></div>}
       {settingsOpen && <SpaceSettings space={space} onClose={() => setSettingsOpen(false)} onSave={updated => { onUpdate(updated); setSettingsOpen(false) }} />}
+      {uploadOpen && (
+        <UploadPhotosModal
+          token={token}
+          onClose={() => setUploadOpen(false)}
+          onUploaded={(added) => {
+            setSpacePhotos(current => [...added, ...current])
+            setUploadOpen(false)
+          }}
+        />
+      )}
     </section>
+  )
+}
+
+function UploadPhotosModal({
+  token,
+  onClose,
+  onUploaded,
+}: {
+  token: string
+  onClose: () => void
+  onUploaded: (added: typeof photos) => void
+}) {
+  const [files, setFiles] = useState<File[]>([])
+  const [statusLog, setStatusLog] = useState<string[]>([])
+  const [uploading, setUploading] = useState(false)
+  const [error, setError] = useState('')
+
+  async function handleUpload(event: FormEvent) {
+    event.preventDefault()
+    if (!files.length) return
+    setUploading(true)
+    setError('')
+    const log: string[] = []
+    const added: typeof photos = []
+
+    try {
+      for (const file of files) {
+        const hash = await computeSha256(file)
+        if (token) {
+          const init = await api<{ upload_id: string; already_exists: boolean }>('/v1/uploads/init', {
+            method: 'POST',
+            token,
+            body: {
+              name: file.name,
+              size_bytes: file.size,
+              mime_type: file.type || 'image/jpeg',
+              content_hash: hash,
+            },
+          })
+          if (init.already_exists) {
+            log.push(`↺ ${file.name}: Deduplicated (already in Vault)`)
+          } else {
+            await api('/v1/uploads/complete', {
+              method: 'POST',
+              token,
+              body: { upload_id: init.upload_id },
+            })
+            log.push(`✓ ${file.name}: Uploaded original (${(file.size / 1024 / 1024).toFixed(2)} MB)`)
+          }
+        } else {
+          log.push(`✓ ${file.name}: Staged original (${(file.size / 1024 / 1024).toFixed(2)} MB)`)
+        }
+        added.push({
+          id: `up-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          src: URL.createObjectURL(file),
+          by: 'You',
+          takenAt: 'Just now',
+        })
+      }
+      setStatusLog(log)
+      onUploaded(added)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Upload failed')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
+      <section className="modal" role="dialog" aria-modal="true" onMouseDown={e => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <p>ZERO-COMPRESSION VAULT</p>
+            <h2>Upload Original Photos</h2>
+          </div>
+          <button className="icon-button" onClick={onClose}>×</button>
+        </div>
+        <form onSubmit={handleUpload}>
+          <label>
+            <span>Select original files (JPEG, PNG, HEIC, RAW/DNG)</span>
+            <input
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={e => setFiles(Array.from(e.target.files ?? []))}
+            />
+          </label>
+          {files.length > 0 && (
+            <div className="pt-info-card">
+              <div className="pt-info-card-header">
+                <b>{files.length} original file(s) selected</b>
+                <span className="pt-info-card-badge">SHA-256 Dedupe</span>
+              </div>
+              <p>Total size: {(files.reduce((acc, f) => acc + f.size, 0) / 1024 / 1024).toFixed(2)} MB · Never compressed</p>
+            </div>
+          )}
+          {statusLog.map((line, i) => (
+            <small key={i} style={{ color: 'var(--lime)', display: 'block' }}>{line}</small>
+          ))}
+          {error && <p className="auth-error">{error}</p>}
+          <div className="modal-actions">
+            <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
+            <button type="submit" className="primary-button" disabled={!files.length || uploading}>
+              {uploading ? 'Hashing & Uploading...' : 'Upload Originals'}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
   )
 }
 
@@ -457,8 +587,8 @@ function SpaceSettings({ space, onClose, onSave }: { space: Space; onClose: () =
   return <div className="modal-backdrop" onMouseDown={onClose}><section className="modal" onMouseDown={event => event.stopPropagation()}><div className="modal-header"><div><p>PHOTO SPACE</p><h2>Space settings</h2></div><button className="icon-button" onClick={onClose}>×</button></div><form onSubmit={event => { event.preventDefault(); const cover = photos.find(photo => photo.id === coverPhotoId); onSave({ ...space, name, handle, description, coverPhotoId, cover: cover?.src ?? space.cover }) }}><label><span>Name</span><input value={name} onChange={event => setName(event.target.value)} /></label><label><span>.4to Space handle</span><div className="handle-control"><input value={handle} onChange={event => setHandle(event.target.value.toLowerCase().replace(/[^a-z0-9_]/g, '_'))} /><button type="button" className="secondary-button small" onClick={copySpaceLink}>{copied ? 'Copied' : 'Copy link'}</button></div><small className="field-hint">Share as @{handle || 'your_space'}</small></label><label><span>Description</span><textarea value={description} onChange={event => setDescription(event.target.value)} /></label><fieldset><legend>Preview image from this Space</legend><div className="preview-picker">{photos.map(photo => <button type="button" key={photo.id} className={photo.id === coverPhotoId ? 'preview-option selected' : 'preview-option'} onClick={() => setCoverPhotoId(photo.id)}><img src={photo.src} alt={`Use photo by ${photo.by}`} /><span>{photo.by} · {photo.takenAt}</span></button>)}</div></fieldset><div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>Cancel</button><button type="submit" className="primary-button">Save settings</button></div></form></section></div>
 }
 
-function PhotoGrid({ onView }: { onView: (src: string) => void }) {
-  return <div className="photo-grid">{photos.map(photo => <button key={photo.id} onClick={() => onView(photo.src)}><img src={photo.src} alt="" /><span>{photo.by} · {photo.takenAt}</span></button>)}</div>
+function PhotoGrid({ items = photos, onView }: { items?: typeof photos; onView: (src: string) => void }) {
+  return <div className="photo-grid">{items.map(photo => <button key={photo.id} onClick={() => onView(photo.src)}><img src={photo.src} alt="" /><span>{photo.by} · {photo.takenAt}</span></button>)}</div>
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

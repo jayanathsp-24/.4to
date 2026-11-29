@@ -80,3 +80,66 @@ def test_websocket_unauthorized_subscription_rejected():
         assert "error" in msg
         assert "Forbidden" in msg["error"]
 
+
+def test_vault_upload_dedup_quota_and_stats():
+    reg = client.post(
+        "/v1/auth/register",
+        json={"email": "vault@example.com", "password": "password123", "username": "vaultuser", "display_name": "Vault User"},
+    )
+    token = reg.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Unsupported MIME rejected
+    bad_mime = client.post(
+        "/v1/uploads/init",
+        headers=headers,
+        json={"name": "script.exe", "size_bytes": 1024, "mime_type": "application/x-msdownload", "content_hash": "a" * 64},
+    )
+    assert bad_mime.status_code == 415
+
+    # Quota exceeded rejected (5 GB + 1 byte)
+    over_quota = client.post(
+        "/v1/uploads/init",
+        headers=headers,
+        json={"name": "huge.jpg", "size_bytes": 5 * 1024**3 + 1, "mime_type": "image/jpeg", "content_hash": "b" * 64},
+    )
+    assert over_quota.status_code == 413
+
+    # Valid upload init + complete
+    init = client.post(
+        "/v1/uploads/init",
+        headers=headers,
+        json={"name": "../../../evil/IMG_0001.JPG", "size_bytes": 4_200_000, "mime_type": "image/jpeg", "content_hash": "c" * 64},
+    )
+    assert init.status_code == 200
+    assert init.json()["already_exists"] is False
+    upload_id = init.json()["upload_id"]
+
+    done = client.post("/v1/uploads/complete", headers=headers, json={"upload_id": upload_id})
+    assert done.status_code == 201
+    photo_id = done.json()["id"]
+
+    # Deduplication by SHA-256 content_hash
+    dup = client.post(
+        "/v1/uploads/init",
+        headers=headers,
+        json={"name": "IMG_0001_copy.JPG", "size_bytes": 4_200_000, "mime_type": "image/jpeg", "content_hash": "c" * 64},
+    )
+    assert dup.status_code == 200
+    assert dup.json()["already_exists"] is True
+    assert dup.json()["photo_id"] == photo_id
+
+    # Vault stats check
+    stats = client.get("/v1/vault/stats", headers=headers)
+    assert stats.status_code == 200
+    assert stats.json()["photo_count"] == 1
+    assert stats.json()["storage_used_bytes"] == 4_200_000
+
+    # Delete photo reclaims quota
+    deleted = client.delete(f"/v1/tree/photos/{photo_id}", headers=headers)
+    assert deleted.status_code == 200
+    stats_after = client.get("/v1/vault/stats", headers=headers)
+    assert stats_after.json()["photo_count"] == 0
+    assert stats_after.json()["storage_used_bytes"] == 0
+
+
