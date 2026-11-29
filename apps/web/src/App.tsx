@@ -976,6 +976,15 @@ function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: 
   const [exportStatus, setExportStatus] = useState<'idle' | 'packing' | 'ready'>('idle')
   const [suggestOpen, setSuggestOpen] = useState(false)
   const [spacePhotos, setSpacePhotos] = useState(photos)
+  const [remindedIds, setRemindedIds] = useState<string[]>([])
+
+  async function handleRemind(personId: string) {
+    if (remindedIds.includes(personId)) return
+    setRemindedIds(curr => [...curr, personId])
+    if (token) {
+      await api(`/v1/spaces/${space.id}/remind/${personId}`, { method: 'POST', token }).catch(() => {})
+    }
+  }
 
   useEffect(() => {
     if (!token) return
@@ -1074,7 +1083,24 @@ function SpaceScreen({ space, token, onBack, onUpdate }: { space: Space; token: 
         )}
       </div>
       {tab === 'photos' && <><div className="contribution"><span>{space.progress} of {space.total} members have added photos</span><div className="progress"><span style={{ width: `${space.progress / space.total * 100}%` }} /></div></div><PhotoGrid items={spacePhotos} onView={setViewer} /></>}
-      {tab === 'members' && <div className="people-list">{people.map(person => <div className="person-row" key={person.id}><Avatar person={person} /><div><b>{person.name}</b><p>@{person.username}</p></div><span>{person.role}</span><button className="text-button">{t.remind}</button></div>)}</div>}
+      {tab === 'members' && (
+        <div className="people-list">
+          {people.map(person => (
+            <div className="person-row" key={person.id}>
+              <Avatar person={person} />
+              <div><b>{person.name}</b><p>@{person.username}</p></div>
+              <span>{person.role}</span>
+              <button
+                className="text-button"
+                disabled={remindedIds.includes(person.id)}
+                onClick={() => handleRemind(person.id)}
+              >
+                {remindedIds.includes(person.id) ? 'Reminded ✓' : t.remind}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {tab === 'chat' && (
         <div className="chat-panel">
           <div style={{ padding: '6px 14px', borderBottom: '1px solid var(--border)', fontSize: 11, color: wsConnected ? 'var(--lime)' : 'var(--text-muted)' }}>
