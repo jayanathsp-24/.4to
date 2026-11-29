@@ -1062,5 +1062,40 @@ input::placeholder, textarea::placeholder { color: var(--text-muted); }
   font-size: 26px;
   margin: 0 auto 16px;
 }
+.auth-status {
+  font-size: 12px;
+  margin-top: -2px;
+  color: var(--text-muted);
+}
+.auth-status.ok {
+  color: var(--lime);
+}
+.auth-status.taken {
+  color: var(--danger);
+}
+.auth-method-toggle {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.auth-otp-banner {
+  background: rgba(166, 255, 0, 0.12);
+  border: 1px dashed var(--lime);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 13px;
+  color: var(--text);
+}
+.auth-otp-banner b {
+  color: var(--lime);
+  font-family: monospace;
+  font-size: 16px;
+  letter-spacing: 3px;
+}
 
 
