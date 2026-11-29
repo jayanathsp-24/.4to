@@ -92,7 +92,24 @@ function App() {
     setView('spaces')
   }
 
-  if (!authenticated) return <AuthScreen onLogin={(nextToken) => { setToken(nextToken ?? ''); setAuthenticated(true) }} />
+  if (!authenticated) {
+    return (
+      <AuthScreen
+        onLogin={(nextToken, loggedUser) => {
+          setToken(nextToken ?? '')
+          if (loggedUser) {
+            setUserProfile(prev => ({
+              ...prev,
+              name: loggedUser.name || prev.name,
+              username: loggedUser.username || prev.username,
+              email: loggedUser.email || prev.email,
+            }))
+          }
+          setAuthenticated(true)
+        }}
+      />
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -156,61 +173,285 @@ function Loading() {
   return <div className="loading-state"><div className="spinner" /><span>{t.loading}</span></div>
 }
 
-function AuthScreen({ onLogin }: { onLogin: (token?: string) => void }) {
+function AuthScreen({
+  onLogin,
+}: {
+  onLogin: (token?: string, user?: Partial<UserProfile>) => void
+}) {
   const [mode, setMode] = useState<'login' | 'signup'>('login')
-  const [step, setStep] = useState<'credentials' | '2fa'>('credentials')
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
+  const [step, setStep] = useState<'credentials' | 'otp' | '2fa'>('credentials')
+
+  // Credentials & Profile Fields
   const [displayName, setDisplayName] = useState('')
+  const [username, setUsername] = useState('')
+  const [usernameStatus, setUsernameStatus] = useState<'idle' | 'checking' | 'available' | 'taken' | 'invalid'>('idle')
+  const [email, setEmail] = useState('')
+  const [phone, setPhone] = useState('')
+  const [identifier, setIdentifier] = useState('') // email or phone for login
+  const [password, setPassword] = useState('')
+  const [loginWithOtp, setLoginWithOtp] = useState(false)
+
+  // OTP Verification State
+  const [otpTarget, setOtpTarget] = useState('')
+  const [otpChannel, setOtpChannel] = useState<'email' | 'sms'>('sms')
+  const [otpPurpose, setOtpPurpose] = useState<'register' | 'login'>('register')
+  const [otpCode, setOtpCode] = useState('')
+  const [devOtpHint, setDevOtpHint] = useState('')
+  const [resendCooldown, setResendCooldown] = useState(0)
+
+  // 2FA TOTP State
   const [totpCode, setTotpCode] = useState('')
   const [useBackupCode, setUseBackupCode] = useState(false)
   const [backupCode, setBackupCode] = useState('')
+
   const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
   const [pendingToken, setPendingToken] = useState<string | undefined>(undefined)
+  const [pendingUser, setPendingUser] = useState<Partial<UserProfile> | undefined>(undefined)
 
   const is2FAEnabled = () => {
     return window.localStorage.getItem('4to-2fa-enabled') === 'true'
   }
 
+  // Resend cooldown timer
+  useEffect(() => {
+    if (resendCooldown <= 0) return
+    const timer = window.setTimeout(() => setResendCooldown(c => c - 1), 1000)
+    return () => window.clearTimeout(timer)
+  }, [resendCooldown])
+
+  // Live unique username availability check
+  useEffect(() => {
+    if (mode !== 'signup') return
+    const clean = username.trim().toLowerCase()
+    if (!clean) {
+      setUsernameStatus('idle')
+      return
+    }
+    if (!/^[a-z0-9_]{3,30}$/.test(clean)) {
+      setUsernameStatus('invalid')
+      return
+    }
+    setUsernameStatus('checking')
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api<{ available: boolean }>(`/v1/users/check-username?u=${encodeURIComponent(clean)}`)
+        setUsernameStatus(res.available ? 'available' : 'taken')
+      } catch {
+        // Offline / local fallback check against known users
+        const takenLocally = people.some(p => p.username.toLowerCase() === clean)
+        setUsernameStatus(takenLocally ? 'taken' : 'available')
+      }
+    }, 320)
+    return () => window.clearTimeout(timer)
+  }, [username, mode])
+
+  function finishAuth(nextToken?: string, userObj?: Partial<UserProfile>) {
+    if (is2FAEnabled()) {
+      setPendingToken(nextToken)
+      setPendingUser(userObj)
+      setStep('2fa')
+      return
+    }
+    if (nextToken) {
+      window.localStorage.setItem('4to-access-token', nextToken)
+    }
+    onLogin(nextToken, userObj)
+  }
+
   async function demoLogin() {
     setError('')
     try {
-      const result = await api<{ access_token: string }>('/v1/auth/login', { method: 'POST', body: { email: 'demo@4to.app', password: 'DemoPassword123' } })
-      if (is2FAEnabled()) {
-        setPendingToken(result.access_token)
-        setStep('2fa')
-        return
-      }
-      window.localStorage.setItem('4to-access-token', result.access_token)
-      onLogin(result.access_token)
+      const result = await api<{ access_token: string; user?: { display_name?: string; username?: string; email?: string } }>(
+        '/v1/auth/login',
+        { method: 'POST', body: { identifier: 'demo@4to.app', password: 'DemoPassword123' } }
+      )
+      finishAuth(result.access_token, {
+        name: result.user?.display_name ?? 'Alex Morgan',
+        username: result.user?.username ?? 'alex',
+        email: result.user?.email ?? 'demo@4to.app',
+      })
     } catch {
-      if (is2FAEnabled()) {
-        setPendingToken(undefined)
-        setStep('2fa')
-        return
-      }
-      onLogin()
+      finishAuth(undefined, { name: 'Alex Morgan', username: 'alex', email: 'demo@4to.app' })
     }
+  }
+
+  async function requestOtp(target: string, channel: 'email' | 'sms', purpose: 'register' | 'login') {
+    try {
+      const res = await api<{ ok: boolean; target: string; channel: 'email' | 'sms'; dev_otp?: string }>(
+        '/v1/auth/otp/send',
+        { method: 'POST', body: { target, channel, purpose } }
+      )
+      setOtpTarget(res.target)
+      setOtpChannel(res.channel)
+      setDevOtpHint(res.dev_otp ?? '')
+    } catch {
+      // Local dev fallback if backend is offline
+      const localCode = String(Math.floor(100000 + Math.random() * 900000))
+      setOtpTarget(target)
+      setOtpChannel(channel)
+      setDevOtpHint(localCode)
+    }
+    setOtpPurpose(purpose)
+    setOtpCode('')
+    setResendCooldown(30)
+    setStep('otp')
   }
 
   async function submit(event: FormEvent) {
     event.preventDefault()
     setError('')
-    try {
-      const result = mode === 'signup'
-        ? await api<{ access_token: string }>('/v1/auth/register', { method: 'POST', body: { email, password, username: displayName.toLowerCase().replace(/[^a-z0-9_]/g, '_'), display_name: displayName } })
-        : await api<{ access_token: string }>('/v1/auth/login', { method: 'POST', body: { email, password } })
-      
-      if (mode === 'login' && is2FAEnabled()) {
-        setPendingToken(result.access_token)
-        setStep('2fa')
+
+    if (mode === 'signup') {
+      const cleanUser = username.trim().toLowerCase()
+      if (!/^[a-z0-9_]{3,30}$/.test(cleanUser)) {
+        setError('Username must be 3–30 characters (letters, numbers, underscores).')
+        return
+      }
+      if (usernameStatus === 'taken') {
+        setError(`@${cleanUser} is already taken. Please choose another username.`)
+        return
+      }
+      if (!email.trim() && !phone.trim()) {
+        setError('Please enter an email address or mobile phone number.')
+        return
+      }
+      if (password.length < 8) {
+        setError('Password must be at least 8 characters.')
         return
       }
 
-      window.localStorage.setItem('4to-access-token', result.access_token)
-      onLogin(result.access_token)
+      setBusy(true)
+      try {
+        const res = await api<{
+          access_token: string
+          user: { display_name: string; username: string; email?: string; phone?: string }
+          dev_otps?: { sms?: string; email?: string }
+        }>('/v1/auth/register', {
+          method: 'POST',
+          body: {
+            display_name: displayName.trim(),
+            username: cleanUser,
+            email: email.trim() || null,
+            phone: phone.trim() || null,
+            password,
+          },
+        })
+        setPendingToken(res.access_token)
+        setPendingUser({
+          name: res.user.display_name,
+          username: res.user.username,
+          email: res.user.email || res.user.phone || '',
+        })
+        const target = phone.trim() || email.trim()
+        const channel: 'sms' | 'email' = phone.trim() ? 'sms' : 'email'
+        setOtpTarget(target)
+        setOtpChannel(channel)
+        setOtpPurpose('register')
+        setDevOtpHint((channel === 'sms' ? res.dev_otps?.sms : res.dev_otps?.email) ?? '')
+        setOtpCode('')
+        setResendCooldown(30)
+        setStep('otp')
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : 'Registration failed')
+      } finally {
+        setBusy(false)
+      }
+      return
+    }
+
+    // Login mode
+    const cleanIdentifier = identifier.trim()
+    if (!cleanIdentifier) {
+      setError('Enter your email address or mobile phone number.')
+      return
+    }
+    const guessedChannel: 'email' | 'sms' = cleanIdentifier.includes('@') ? 'email' : 'sms'
+
+    setBusy(true)
+    try {
+      if (loginWithOtp) {
+        await requestOtp(cleanIdentifier, guessedChannel, 'login')
+      } else {
+        if (!password) {
+          setError('Please enter your password.')
+          return
+        }
+        const result = await api<{
+          access_token: string
+          user?: { display_name?: string; username?: string; email?: string; phone?: string; email_verified?: boolean; phone_verified?: boolean }
+        }>('/v1/auth/login', {
+          method: 'POST',
+          body: { identifier: cleanIdentifier, password },
+        })
+        setPendingToken(result.access_token)
+        setPendingUser({
+          name: result.user?.display_name ?? 'Alex Morgan',
+          username: result.user?.username ?? 'alex',
+          email: result.user?.email || result.user?.phone || cleanIdentifier,
+        })
+        // Prompt OTP verification on mobile/email to satisfy verified sign-in
+        await requestOtp(cleanIdentifier, guessedChannel, 'login')
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Login failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function submitOtp(event: FormEvent) {
+    event.preventDefault()
+    setError('')
+    const cleanCode = otpCode.trim()
+    if (cleanCode.length !== 6) {
+      setError('Enter the 6-digit verification code.')
+      return
+    }
+
+    setBusy(true)
+    try {
+      if (otpPurpose === 'login' && loginWithOtp) {
+        const res = await api<{
+          access_token: string
+          user: { display_name: string; username: string; email?: string; phone?: string }
+        }>('/v1/auth/login', {
+          method: 'POST',
+          body: { identifier: otpTarget, otp_code: cleanCode },
+        })
+        finishAuth(res.access_token, {
+          name: res.user.display_name,
+          username: res.user.username,
+          email: res.user.email || res.user.phone || otpTarget,
+        })
+      } else {
+        const res = await api<{
+          verified: boolean
+          access_token?: string
+          user?: { display_name: string; username: string; email?: string; phone?: string }
+        }>('/v1/auth/otp/verify', {
+          method: 'POST',
+          body: { target: otpTarget, code: cleanCode, purpose: otpPurpose },
+        })
+        const finalToken = res.access_token ?? pendingToken
+        const finalUser = res.user
+          ? {
+              name: res.user.display_name,
+              username: res.user.username,
+              email: res.user.email || res.user.phone || otpTarget,
+            }
+          : pendingUser
+        finishAuth(finalToken, finalUser)
+      }
+    } catch (cause) {
+      // If running offline with local devOtpHint matching, allow local verification
+      if (devOtpHint && cleanCode === devOtpHint) {
+        finishAuth(pendingToken, pendingUser)
+      } else {
+        setError(cause instanceof Error ? cause.message : 'Invalid verification code')
+      }
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -229,36 +470,205 @@ function AuthScreen({ onLogin }: { onLogin: (token?: string) => void }) {
       return
     }
 
-    // Verified successfully
     if (pendingToken) {
       window.localStorage.setItem('4to-access-token', pendingToken)
-      onLogin(pendingToken)
-    } else {
-      onLogin()
     }
+    onLogin(pendingToken, pendingUser)
   }
 
   return (
     <div className="auth-screen">
       <div className="auth-mark"><Logo /><p>{t.tagline}</p></div>
-      {step === 'credentials' ? (
+
+      {step === 'credentials' && (
         <main className="auth-card">
           <div className="auth-switch">
-            <button className={mode === 'login' ? 'active' : ''} onClick={() => setMode('login')}>{t.login}</button>
-            <button className={mode === 'signup' ? 'active' : ''} onClick={() => setMode('signup')}>{t.signup}</button>
+            <button
+              type="button"
+              className={mode === 'login' ? 'active' : ''}
+              onClick={() => { setMode('login'); setError('') }}
+            >
+              {t.login}
+            </button>
+            <button
+              type="button"
+              className={mode === 'signup' ? 'active' : ''}
+              onClick={() => { setMode('signup'); setError('') }}
+            >
+              {t.signup}
+            </button>
           </div>
+
           <form onSubmit={submit}>
-            {mode === 'signup' && <label><span>Display name</span><input value={displayName} onChange={event => setDisplayName(event.target.value)} placeholder="Alex Morgan" required /></label>}
-            <label><span>{t.email}</span><input type="email" value={email} onChange={event => setEmail(event.target.value)} placeholder="alex@example.com" required /></label>
-            <label><span>{t.password}</span><input type="password" value={password} onChange={event => setPassword(event.target.value)} placeholder="••••••••" required /></label>
-            {mode === 'login' && <button type="button" className="text-button">{t.forgot}</button>}
-            <button className="primary-button" type="submit">{mode === 'login' ? t.login : t.signup}</button>
+            {mode === 'signup' ? (
+              <>
+                <label>
+                  <span>Full Name</span>
+                  <input
+                    value={displayName}
+                    onChange={e => setDisplayName(e.target.value)}
+                    placeholder="Alex Morgan"
+                    required
+                  />
+                </label>
+
+                <label>
+                  <span>Choose Unique Username</span>
+                  <input
+                    value={username}
+                    onChange={e => setUsername(e.target.value.replace(/^@/, '').toLowerCase())}
+                    placeholder="alex_morgan"
+                    required
+                  />
+                  {usernameStatus === 'checking' && <small className="auth-status">Checking availability...</small>}
+                  {usernameStatus === 'available' && <small className="auth-status ok">✓ @{username} is available</small>}
+                  {usernameStatus === 'taken' && <small className="auth-status taken">✕ @{username} is already taken</small>}
+                  {usernameStatus === 'invalid' && <small className="auth-status taken">3–30 chars: letters, numbers, or _ only</small>}
+                </label>
+
+                <label>
+                  <span>Email Address</span>
+                  <input
+                    type="email"
+                    value={email}
+                    onChange={e => setEmail(e.target.value)}
+                    placeholder="alex@example.com"
+                  />
+                </label>
+
+                <label>
+                  <span>Mobile Phone Number (for SMS OTP)</span>
+                  <input
+                    type="tel"
+                    value={phone}
+                    onChange={e => setPhone(e.target.value)}
+                    placeholder="+94 77 123 4567"
+                  />
+                </label>
+
+                <label>
+                  <span>{t.password}</span>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={e => setPassword(e.target.value)}
+                    placeholder="8+ characters"
+                    minLength={8}
+                    required
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <label>
+                  <span>Email or Mobile Number</span>
+                  <input
+                    value={identifier}
+                    onChange={e => setIdentifier(e.target.value)}
+                    placeholder="alex@example.com or +94771234567"
+                    required
+                  />
+                </label>
+
+                {!loginWithOtp && (
+                  <label>
+                    <span>{t.password}</span>
+                    <input
+                      type="password"
+                      value={password}
+                      onChange={e => setPassword(e.target.value)}
+                      placeholder="••••••••"
+                      required
+                    />
+                  </label>
+                )}
+
+                <div className="auth-method-toggle">
+                  <button
+                    type="button"
+                    className="text-button"
+                    style={{ margin: 0 }}
+                    onClick={() => { setLoginWithOtp(!loginWithOtp); setError('') }}
+                  >
+                    {loginWithOtp ? 'Use Password instead' : 'Sign in with OTP code only'}
+                  </button>
+                  {!loginWithOtp && <button type="button" className="text-button" style={{ margin: 0 }}>{t.forgot}</button>}
+                </div>
+              </>
+            )}
+
+            <button className="primary-button" type="submit" disabled={busy}>
+              {busy ? 'Sending code...' : mode === 'login' ? (loginWithOtp ? 'Send Login OTP' : t.login) : 'Create Account & Verify'}
+            </button>
             {error && <p className="auth-error">{error}</p>}
           </form>
+
           <div className="divider"><span>or</span></div>
           <button className="secondary-button" type="button" onClick={demoLogin}>{t.continueDemo}</button>
         </main>
-      ) : (
+      )}
+
+      {step === 'otp' && (
+        <main className="auth-card">
+          <div className="pt-auth-2fa-shield">{otpChannel === 'sms' ? '📱' : '✉️'}</div>
+          <h2 style={{ textAlign: 'center', margin: '0 0 6px', fontSize: 22 }}>
+            Verify {otpChannel === 'sms' ? 'Mobile Number' : 'Email Address'}
+          </h2>
+          <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 13, margin: '0 0 16px', lineHeight: 1.4 }}>
+            We sent a 6-digit verification code via {otpChannel === 'sms' ? 'SMS' : 'email'} to <b>{otpTarget}</b>.
+          </p>
+
+          {devOtpHint && (
+            <div className="auth-otp-banner">
+              <span>Dev Mode OTP:</span>
+              <b>{devOtpHint}</b>
+            </div>
+          )}
+
+          <form onSubmit={submitOtp}>
+            <label>
+              <span>6-Digit Verification Code</span>
+              <input
+                className="pt-2fa-input"
+                value={otpCode}
+                onChange={e => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="000000"
+                maxLength={6}
+                inputMode="numeric"
+                pattern="[0-9]*"
+                required
+                autoFocus
+              />
+            </label>
+
+            <div className="auth-method-toggle">
+              <button
+                type="button"
+                className="text-button"
+                style={{ margin: 0 }}
+                disabled={resendCooldown > 0}
+                onClick={() => requestOtp(otpTarget, otpChannel, otpPurpose)}
+              >
+                {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : 'Resend verification code'}
+              </button>
+            </div>
+
+            <button className="primary-button" type="submit" disabled={busy}>
+              {busy ? 'Verifying...' : 'Verify & Continue'}
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => { setStep('credentials'); setError('') }}
+            >
+              Back
+            </button>
+            {error && <p className="auth-error">{error}</p>}
+          </form>
+        </main>
+      )}
+
+      {step === '2fa' && (
         <main className="auth-card">
           <div className="pt-auth-2fa-shield">🔐</div>
           <h2 style={{ textAlign: 'center', margin: '0 0 6px', fontSize: 22 }}>Two-Factor Verification</h2>

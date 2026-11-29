@@ -5,23 +5,96 @@ import { Brand } from "../../components/Brand";
 import { colors } from "../../theme/colors";
 import { typography } from "../../theme/typography";
 
+const API_URL = process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:8000";
+
 export default function LoginScreen() {
-  const [email, setEmail] = useState("");
+  const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
-  const [step, setStep] = useState<"credentials" | "2fa">("credentials");
+  const [loginWithOtp, setLoginWithOtp] = useState(false);
+  const [step, setStep] = useState<"credentials" | "otp" | "2fa">("credentials");
+  const [otpCode, setOtpCode] = useState("");
+  const [devOtpHint, setDevOtpHint] = useState("");
   const [totpCode, setTotpCode] = useState("");
   const [useBackupCode, setUseBackupCode] = useState(false);
   const [backupCode, setBackupCode] = useState("");
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  function signIn() {
-    if (!email || password.length < 8) {
-      setError("Enter an email and a password of at least 8 characters.");
+  async function signIn() {
+    const clean = identifier.trim();
+    if (!clean) {
+      setError("Enter your email address or mobile phone number.");
+      return;
+    }
+    if (!loginWithOtp && password.length < 8) {
+      setError("Password must be at least 8 characters.");
       return;
     }
     setError("");
-    // If demo or 2FA account, prompt 2FA step
-    setStep("2fa");
+    const channel = clean.includes("@") ? "email" : "sms";
+
+    setBusy(true);
+    try {
+      if (!loginWithOtp) {
+        const res = await fetch(`${API_URL}/v1/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ identifier: clean, password }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({ detail: "Invalid credentials" }))) as { detail?: string };
+          setError(typeof err.detail === "string" ? err.detail : "Invalid credentials");
+          return;
+        }
+      }
+      // Send OTP verification code to email or mobile
+      const otpRes = await fetch(`${API_URL}/v1/auth/otp/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: clean, channel, purpose: "login" }),
+      });
+      if (otpRes.ok) {
+        const data = (await otpRes.json()) as { dev_otp?: string };
+        setDevOtpHint(data.dev_otp ?? "");
+      }
+    } catch {
+      setDevOtpHint(String(Math.floor(100000 + Math.random() * 900000)));
+    } finally {
+      setBusy(false);
+    }
+
+    setOtpCode("");
+    setStep("otp");
+  }
+
+  async function verifyOtp() {
+    setError("");
+    if (otpCode.trim().length !== 6) {
+      setError("Enter the 6-digit verification code.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_URL}/v1/auth/otp/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target: identifier.trim(), code: otpCode.trim(), purpose: "login" }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({ detail: "Invalid verification code" }))) as { detail?: string };
+        setError(typeof err.detail === "string" ? err.detail : "Invalid verification code");
+        return;
+      }
+      router.replace("/(tabs)/spaces");
+    } catch {
+      if (devOtpHint && otpCode.trim() === devOtpHint) {
+        router.replace("/(tabs)/spaces");
+      } else {
+        setError("Invalid verification code.");
+      }
+    } finally {
+      setBusy(false);
+    }
   }
 
   function verify2FA() {
@@ -43,34 +116,83 @@ export default function LoginScreen() {
       <Brand />
       <Text style={styles.tagline}>Every photo. Every friend. Full quality.</Text>
 
-      {step === "credentials" ? (
+      {step === "credentials" && (
         <>
           <TextInput
             style={styles.input}
-            placeholder="Email"
+            placeholder="Email or Mobile Number (+94...)"
             placeholderTextColor={colors.textMuted}
-            value={email}
-            onChangeText={setEmail}
+            value={identifier}
+            onChangeText={setIdentifier}
             autoCapitalize="none"
-            keyboardType="email-address"
           />
-          <TextInput
-            style={styles.input}
-            placeholder="Password"
-            placeholderTextColor={colors.textMuted}
-            value={password}
-            onChangeText={setPassword}
-            secureTextEntry
-          />
+          {!loginWithOtp ? (
+            <TextInput
+              style={styles.input}
+              placeholder="Password"
+              placeholderTextColor={colors.textMuted}
+              value={password}
+              onChangeText={setPassword}
+              secureTextEntry
+            />
+          ) : null}
+
+          <Pressable onPress={() => { setLoginWithOtp(!loginWithOtp); setError(""); }}>
+            <Text style={styles.link}>
+              {loginWithOtp ? "Use Password instead" : "Sign in with OTP code only"}
+            </Text>
+          </Pressable>
+
           {error ? <Text style={styles.error}>{error}</Text> : null}
-          <Pressable style={styles.primary} onPress={signIn}>
-            <Text style={styles.primaryText}>Log in</Text>
+          <Pressable style={styles.primary} onPress={signIn} disabled={busy}>
+            <Text style={styles.primaryText}>{busy ? "Sending code..." : loginWithOtp ? "Send Login OTP" : "Log in"}</Text>
           </Pressable>
           <Pressable onPress={() => router.push("/(auth)/register")}>
             <Text style={styles.link}>Create an account</Text>
           </Pressable>
         </>
-      ) : (
+      )}
+
+      {step === "otp" && (
+        <View style={styles.twoFactorBox}>
+          <Text style={styles.twoFactorBadge}>
+            {identifier.includes("@") ? "✉️ EMAIL OTP VERIFICATION" : "📱 SMS OTP VERIFICATION"}
+          </Text>
+          <Text style={styles.twoFactorTitle}>Verify Your Identity</Text>
+          <Text style={styles.twoFactorDesc}>
+            Enter the 6-digit code sent to {identifier.trim()}
+          </Text>
+
+          {devOtpHint ? (
+            <View style={styles.devBanner}>
+              <Text style={styles.devBannerText}>Dev OTP: {devOtpHint}</Text>
+            </View>
+          ) : null}
+
+          <TextInput
+            style={[styles.input, styles.totpInput]}
+            placeholder="000000"
+            placeholderTextColor={colors.textMuted}
+            value={otpCode}
+            onChangeText={(t) => setOtpCode(t.replace(/\D/g, "").slice(0, 6))}
+            keyboardType="number-pad"
+            maxLength={6}
+            autoFocus
+          />
+
+          {error ? <Text style={styles.error}>{error}</Text> : null}
+
+          <Pressable style={styles.primary} onPress={verifyOtp} disabled={busy}>
+            <Text style={styles.primaryText}>{busy ? "Verifying..." : "Verify & Log in"}</Text>
+          </Pressable>
+
+          <Pressable onPress={() => { setStep("credentials"); setError(""); }}>
+            <Text style={[styles.link, { color: colors.textMuted }]}>← Back</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {step === "2fa" && (
         <View style={styles.twoFactorBox}>
           <Text style={styles.twoFactorBadge}>🔐 TWO-FACTOR AUTHENTICATION</Text>
           <Text style={styles.twoFactorTitle}>Security Verification</Text>
@@ -167,4 +289,13 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: colors.lime,
   },
+  devBanner: {
+    backgroundColor: colors.limeGlow,
+    borderWidth: 1,
+    borderColor: colors.lime,
+    borderRadius: 8,
+    padding: 8,
+    alignItems: "center",
+  },
+  devBannerText: { color: colors.lime, fontWeight: "700", letterSpacing: 2 },
 });

@@ -19,6 +19,15 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173,http://localhost:8081,http://127.0.0.1:5173"
     environment: str = "development"
 
+    # Pluggable OTP / Verification Providers (defaults to dev console mode when unset)
+    otp_provider_email: str = "console"  # "console" | "resend" | "smtp"
+    otp_provider_sms: str = "console"    # "console" | "twilio"
+    resend_api_key: str = ""
+    email_from: str = "noreply@4to.app"
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+
     @model_validator(mode="after")
     def validate_production_security(self) -> "Settings":
         if self.environment == "production":

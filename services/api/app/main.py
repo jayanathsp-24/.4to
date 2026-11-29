@@ -18,6 +18,15 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.db import Base, engine, get_db
+from app.core.otp import (
+    dispatch_otp,
+    generate_otp_code,
+    hash_otp,
+    is_valid_email,
+    is_valid_phone,
+    normalize_phone,
+    verify_otp_hash,
+)
 from app.core.security import (
     create_token,
     get_current_user,
@@ -28,6 +37,7 @@ from app.models.models import (
     Friendship,
     Message,
     Notification,
+    OTPCode,
     Photo,
     PushToken,
     Reminder,
@@ -46,6 +56,8 @@ from app.schemas.schemas import (
     MemberCreate,
     MessageCreate,
     NotificationOut,
+    OTPSendRequest,
+    OTPVerifyRequest,
     PhotoIds,
     PhotoOut,
     PushTokenCreate,
@@ -121,6 +133,9 @@ def user_out(user: User) -> dict[str, Any]:
     return {
         "id": user.id,
         "email": user.email,
+        "phone": user.phone,
+        "email_verified": user.email_verified,
+        "phone_verified": user.phone_verified,
         "username": user.username,
         "display_name": user.display_name,
         "avatar_url": user.avatar_url,
@@ -129,14 +144,125 @@ def user_out(user: User) -> dict[str, Any]:
     }
 
 
+def _resolve_target_and_channel(raw_target: str, explicit_channel: str | None = None) -> tuple[str, str]:
+    target = raw_target.strip()
+    if explicit_channel == "email" or ("@" in target and explicit_channel != "sms"):
+        if not is_valid_email(target):
+            raise HTTPException(422, "Invalid email address")
+        return target.lower(), "email"
+    normalized = normalize_phone(target)
+    if not is_valid_phone(normalized):
+        raise HTTPException(422, "Invalid mobile phone number (use E.164 format e.g. +94771234567)")
+    return normalized, "sms"
+
+
+def _issue_otp(db: Session, target: str, channel: str, purpose: str) -> str:
+    code = generate_otp_code()
+    record = OTPCode(
+        target=target,
+        channel=channel,
+        purpose=purpose,
+        code_hash=hash_otp(target, code),
+        expires_at=datetime.utcnow() + timedelta(minutes=5),
+    )
+    db.add(record)
+    db.commit()
+    dispatch_otp(target, channel, code, purpose)
+    return code
+
+
+def _consume_otp(db: Session, target: str, code: str, purpose: str) -> OTPCode:
+    record = db.scalar(
+        select(OTPCode)
+        .where(OTPCode.target == target, OTPCode.purpose == purpose, OTPCode.consumed_at.is_(None))
+        .order_by(OTPCode.created_at.desc())
+    )
+    if not record:
+        raise HTTPException(400, "No active verification code found. Please request a new code.")
+    if record.expires_at < datetime.utcnow():
+        raise HTTPException(400, "Verification code has expired. Please request a new code.")
+    if record.attempts >= 5:
+        raise HTTPException(429, "Too many failed attempts for this code. Request a new code.")
+    if not verify_otp_hash(target, code, record.code_hash):
+        record.attempts += 1
+        db.commit()
+        raise HTTPException(400, "Invalid verification code.")
+    record.consumed_at = datetime.utcnow()
+    db.commit()
+    return record
+
+
+@app.post("/v1/auth/otp/send")
+def send_otp(payload: OTPSendRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "local"
+    target, channel = _resolve_target_and_channel(payload.target, payload.channel)
+    check_rate_limit(f"otp_send:{client_ip}:{target}", max_requests=5, window_seconds=300)
+    code = _issue_otp(db, target, channel, payload.purpose)
+    response: dict[str, Any] = {
+        "ok": True,
+        "target": target,
+        "channel": channel,
+        "expires_in_seconds": 300,
+    }
+    if settings.environment == "development":
+        response["dev_otp"] = code
+    return response
+
+
+@app.post("/v1/auth/otp/verify")
+def verify_otp(payload: OTPVerifyRequest, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "local"
+    target, channel = _resolve_target_and_channel(payload.target)
+    check_rate_limit(f"otp_verify:{client_ip}:{target}", max_requests=10, window_seconds=300)
+    _consume_otp(db, target, payload.code, payload.purpose)
+
+    user = db.scalar(
+        select(User).where(User.email == target if channel == "email" else User.phone == target)
+    )
+    if user:
+        if channel == "email":
+            user.email_verified = True
+        else:
+            user.phone_verified = True
+        db.commit()
+        db.refresh(user)
+        access = create_token(str(user.id), "access", settings.access_token_minutes)
+        refresh = create_token(str(user.id), "refresh", settings.refresh_token_days * 24 * 60)
+        return {
+            "verified": True,
+            "channel": channel,
+            "access_token": access,
+            "refresh_token": refresh,
+            "token_type": "bearer",
+            "user": user_out(user),
+        }
+    return {"verified": True, "channel": channel}
+
+
 @app.post("/v1/auth/register", status_code=status.HTTP_201_CREATED)
 def register(payload: Register, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     client_ip = request.client.host if request.client else "local"
     check_rate_limit(f"register:{client_ip}", max_requests=20, window_seconds=60)
-    if db.scalar(select(User).where(or_(User.email == str(payload.email), User.username == payload.username.lower()))):
-        raise HTTPException(409, "Email or username already in use")
+
+    clean_email = str(payload.email).lower() if payload.email else None
+    clean_phone: str | None = None
+    if payload.phone:
+        clean_phone = normalize_phone(payload.phone)
+        if not is_valid_phone(clean_phone):
+            raise HTTPException(422, "Invalid mobile phone number (use E.164 format e.g. +94771234567)")
+
+    conditions = [User.username == payload.username.lower()]
+    if clean_email:
+        conditions.append(User.email == clean_email)
+    if clean_phone:
+        conditions.append(User.phone == clean_phone)
+
+    if db.scalar(select(User).where(or_(*conditions))):
+        raise HTTPException(409, "Username, email, or phone number is already in use")
+
     user = User(
-        email=str(payload.email).lower(),
+        email=clean_email,
+        phone=clean_phone,
         password_hash=hash_password(payload.password),
         username=payload.username.lower(),
         display_name=payload.display_name,
@@ -144,18 +270,52 @@ def register(payload: Register, request: Request, db: Session = Depends(get_db))
     db.add(user)
     db.commit()
     db.refresh(user)
+
+    # Issue verification OTPs for provided channels
+    dev_otps: dict[str, str] = {}
+    if clean_phone:
+        dev_otps["sms"] = _issue_otp(db, clean_phone, "sms", "register")
+    if clean_email:
+        dev_otps["email"] = _issue_otp(db, clean_email, "email", "register")
+
     access = create_token(str(user.id), "access", settings.access_token_minutes)
     refresh = create_token(str(user.id), "refresh", settings.refresh_token_days * 24 * 60)
-    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer", "user": user_out(user)}
+    resp: dict[str, Any] = {
+        "access_token": access,
+        "refresh_token": refresh,
+        "token_type": "bearer",
+        "user": user_out(user),
+    }
+    if settings.environment == "development" and dev_otps:
+        resp["dev_otps"] = dev_otps
+    return resp
 
 
 @app.post("/v1/auth/login")
 def login(payload: Login, request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
     client_ip = request.client.host if request.client else "local"
-    check_rate_limit(f"login:{client_ip}:{str(payload.email).lower()}", max_requests=15, window_seconds=60)
-    user = db.scalar(select(User).where(User.email == str(payload.email).lower()))
-    if not user or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(401, "Invalid email or password")
+    raw_identifier = payload.identifier or (str(payload.email) if payload.email else payload.phone) or ""
+    target, channel = _resolve_target_and_channel(raw_identifier)
+    check_rate_limit(f"login:{client_ip}:{target}", max_requests=15, window_seconds=60)
+
+    user = db.scalar(
+        select(User).where(User.email == target if channel == "email" else User.phone == target)
+    )
+    if not user:
+        raise HTTPException(401, "Invalid credentials")
+
+    if payload.otp_code:
+        _consume_otp(db, target, payload.otp_code, "login")
+        if channel == "email":
+            user.email_verified = True
+        else:
+            user.phone_verified = True
+        db.commit()
+        db.refresh(user)
+    else:
+        if not payload.password or not verify_password(payload.password, user.password_hash):
+            raise HTTPException(401, "Invalid credentials")
+
     access = create_token(str(user.id), "access", settings.access_token_minutes)
     refresh = create_token(str(user.id), "refresh", settings.refresh_token_days * 24 * 60)
     return {"access_token": access, "refresh_token": refresh, "token_type": "bearer", "user": user_out(user)}
@@ -1021,7 +1181,8 @@ async def websocket_endpoint(websocket: WebSocket, token: str) -> None:
                     await websocket.send_text(json.dumps({"error": "Invalid space_id"}))
                     continue
                 # Verify user is an active member of this space before granting access
-                db = next(get_db())
+                db_provider = app.dependency_overrides.get(get_db, get_db)
+                db = next(db_provider())
                 try:
                     member = member_for(db, target_space_id, user_uuid)
                     if not member or member.status != "joined":

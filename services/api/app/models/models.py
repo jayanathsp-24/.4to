@@ -13,7 +13,10 @@ def utcnow() -> datetime:
 class User(Base):
     __tablename__ = "users"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(20), unique=True, nullable=True)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    phone_verified: Mapped[bool] = mapped_column(Boolean, default=False)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     username: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
     display_name: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -22,6 +25,19 @@ class User(Base):
     storage_limit_bytes: Mapped[int] = mapped_column(BigInteger, default=5 * 1024**3)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class OTPCode(Base):
+    __tablename__ = "otp_codes"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    target: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    channel: Mapped[str] = mapped_column(String(10), nullable=False)  # email | sms
+    purpose: Mapped[str] = mapped_column(String(20), nullable=False)  # register | login | verify
+    code_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class Friendship(Base):
